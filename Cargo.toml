@@ -9,7 +9,7 @@ panic = "unwind"
 
 [package]
 name = "loregraph"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "loregraph — memory knowledge-graph for AI coding-agent sessions + repos (single binary). PoC: Claude Code chat ingest + repo crunch + graph + canvas."
@@ -81,6 +81,16 @@ schemars = { version = "1", optional = true }         # JsonSchema derive for th
 # without a key or network; only the actual HTTP call needs credentials.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"], optional = true }
 
+# --- OPTIONAL: System-1 judgment provider (feature `systemone`, PLAN.md §5.4 J1) -------------
+# A System-1 model answers typed questions — intent routing, evidence re-ranking, a decision
+# gate — with calibrated probabilities in ~70-500ms instead of generating text. One client
+# speaks the shared `POST /v1/systemone` protocol, so it reaches the hosted service (Jev /
+# typesafe.ai) AND the self-hostable servers that implement the same endpoint (openjev, von, …).
+# Reuses the `reqwest` dependency the `byo-llm` extractor already carries (rustls, no OpenSSL/C;
+# blocking, since every call site is off the hot path and has a local fallback). OFF by default:
+# it needs network, which the air-gap default forbids, and no environment variable can turn it
+# on in a binary built without this feature.
+
 # --- OPTIONAL: neural embedder (feature `neural`, PLAN.md §5.3 R2 — Beta tier) ---
 # Real contextual sentence embeddings via a local transformer (candle = pure-Rust CPU
 # inference; no ONNX/C in the model-inference path — tokenizers uses the Oniguruma/C
@@ -112,6 +122,13 @@ byo-llm = ["dep:reqwest"]
 # Neural embedder (R2 Beta). Opt-in: pulls candle + tokenizers. Needs a local model dir at
 # runtime (LORE_EMBED_BACKEND=neural LORE_EMBED_MODEL=<dir>). Heavy build.
 neural = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers"]
+# Typed System-1 judgments (intent routing / re-ranking / decision gate). Opt-in: pulls reqwest.
+# At runtime, point it at a server with LORE_SYSTEMONE_ENDPOINT (self-hosted: openjev, von, …)
+# and/or LORE_SYSTEMONE_API_KEY (the hosted service). Neither set = off.
+systemone = ["dep:reqwest"]
+# Deprecated alias kept because `typesafe` is what the first cut of this feature was called, and
+# it names one vendor rather than the protocol. Prefer `systemone`.
+typesafe = ["systemone"]
 # Sublinear approximate vector search (HNSW). Pure-Rust, ZERO new deps — swaps the exact
 # BruteForceIndex for a navigable-small-world graph at the same trait. Off by default: brute
 # force is the recall oracle and exact at PoC scale. A gate test pins recall@1 >= 0.98 vs the

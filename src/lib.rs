@@ -12,17 +12,26 @@
 //! The engine is built from swappable seams, each with a pure-Rust default and a
 //! feature-gated heavy impl (the recall/recall pattern):
 //! [`ingest::SessionSource`] · [`embed::Embedder`] · [`index::BruteForceIndex`] ·
-//! [`graph::MemGraph`] · [`store::Store`].
+//! [`graph::MemGraph`] · [`store::Store`] · [`systemone::SystemOne`].
 
 pub mod api;
 pub mod ask;
+/// The portable bundle — export a memory graph to one file, import/merge it on another machine.
+/// Merging is an upsert, not a reconciliation (PLAN.md §5.5).
+pub mod bundle;
 pub mod coderepo;
+/// The continuity brief — a budgeted, delta-aware context pack for a session that is starting,
+/// resuming, or reconnecting (`ARCHITECTURE.md` §9.5).
+pub mod context;
 pub mod decision;
 pub mod embed;
 pub mod git;
 pub mod graph;
 pub mod index;
 pub mod ingest;
+/// Intent routing + the onboard, finetunable classifier head: what a recall query is *for*,
+/// and which [`intent::RetrievalPlan`] answers it (PLAN.md §5.4 J2/J3).
+pub mod intent;
 /// BYO-key LLM decision extractor (T3). The pure request-build / response-parse logic always
 /// compiles + is tested; the network `extract()` is gated behind the `byo-llm` feature.
 pub mod llm;
@@ -30,6 +39,10 @@ pub mod mcp;
 pub mod model;
 pub mod redact;
 pub mod store;
+/// The System-1 judgment seam — typed questions answered with calibrated probabilities by any
+/// server on the shared `POST /v1/systemone` protocol, hosted or self-hosted, behind the
+/// `systemone` feature (`typesafe` is a deprecated alias). PLAN.md §5.4 J1.
+pub mod systemone;
 pub mod ui;
 
 /// Crate version, surfaced by `lore version`.

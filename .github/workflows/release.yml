@@ -71,13 +71,19 @@ jobs:
         with:
           tool: cross
 
+      # `--features mcp` ships the agent-facing MCP server in the released artifact. Without it
+      # an installed `lore mcp` only prints its tool contract, so the headline integration —
+      # the agent self-recalling instead of re-asking — would be reachable only by building from
+      # source. rmcp + schemars are pure Rust (no C, no network at rest), so the static-musl /
+      # air-gap invariant holds. `index-hnsw` is deliberately NOT enabled: it is equally dep-free
+      # but pathological on re-index until the full-rebuild-per-changed-vector bug is fixed.
       - name: Build (cross)
         if: matrix.cross
-        run: cross build --release --bin "$BIN" --target ${{ matrix.target }}
+        run: cross build --release --bin "$BIN" --features mcp --target ${{ matrix.target }}
 
       - name: Build (native)
         if: ${{ !matrix.cross }}
-        run: cargo build --release --bin "$BIN" --target ${{ matrix.target }}
+        run: cargo build --release --bin "$BIN" --features mcp --target ${{ matrix.target }}
         shell: bash
 
       - name: Package

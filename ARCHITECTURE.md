@@ -6,7 +6,7 @@
 > honest moat, see [`PLAN.md`](./PLAN.md).
 >
 > Status: **early PoC — the core slice runs** (`index` / `ask` / `serve` / `mcp` /
-> `doctor`). Last updated 2026-06-29.
+> `doctor` / `intent`). Last updated 2026-09-22 (0.2.0: the judgment seam, §7.1).
 
 loregraph (package `loregraph`, lib/bin `lore`) is **one process, one static binary** with
 no external services. Two producers — chat transcript ingest and repo crunch — feed a
@@ -24,16 +24,21 @@ carry **As-built** notes where they differ from the original design prose.
 | Component | As-built today | Design target (deferred) |
 |---|---|---|
 | Ingest path | **Synchronous** — `ingest_session` / `ingest_repo` build a `WalRecord` batch → WAL append+fsync → apply to memory; `save()` checkpoints to redb | async single-writer task + bounded mpsc + background indexer |
+| Refresh | **Incremental** — per-transcript `cursors` (fingerprint + offset): unchanged files skipped, grown ones tail-read; `lore watch` polls, `lore install-hooks` writes the triggers (§9.1) | filesystem-event watcher |
+| Process model | **One writer, any number of snapshot readers** — a reader rehydrates and releases redb's lock; `Store::reload` catches it up; read-only notes go to an inbox the writer drains (§9.3–9.4) | a daemon owning the data-dir, thin clients over a socket |
+| Continuity | **`context::build`** — budgeted, delta-aware brief over a `lore1:` cursor, on CLI / MCP / HTTP; `Continues` session lineage (§9.5) | — |
 | WAL record | `WalRecord` = `Node \| Edge \| Vector` (CRC-framed) | `NormalizedEvent` stream |
-| redb tables | `nodes`, `edges`, `vectors` (raw f32 LE bytes), `meta` (embedder id/dim) | `+ adj`, `chash`, `cursors`, `watermark`, Parquet tier |
-| Dedup / re-index | content-addressed `NodeId` upsert (idempotent); **full re-index** each run | per-source `Cursor` watermarks + incremental checkpoint |
+| redb tables | `nodes`, `edges`, `vectors` (raw f32 LE bytes), `meta` (embedder id/dim), `cursors` (per-transcript read state) | `+ adj`, `chash`, `watermark`, Parquet tier |
+| Dedup / re-index | content-addressed `NodeId` upsert (idempotent); **per-source cursors + delta checkpoint** (§9.1–9.2) | (shipped early) |
 | Embedder | `DynEmbedder` enum (`HashEmbedder` default \| `StaticEmbedder` GloVe word-vectors \| `NeuralEmbedder` candle BERT, `--features neural`), **runtime-selected via env**; id+dim stamped in `meta`, mismatch refused | — |
 | Vector index | `VectorIndex` enum: `BruteForceIndex` (exact cosine, id→slot map, O(1) upsert) default \| pure-Rust **HNSW** behind `--features index-hnsw` (build-time swap, same seam, rebuilt from redb on open) | usearch |
-| Retriever | `ask::recall(store, query, k)` **free function** — R1 kind-prior + value-node semantic set, graph hop, exact-lexical, **BM25 fallback**, R4 centrality (value nodes) + supersession finalize | `Retriever` trait + `HybridRetriever` + `RecallQuery{weights,seed,…}` |
+| Retriever | `ask::recall_with_plan(store, query, k, plan)` — R1 kind-prior + value-node semantic set, graph hop, exact-lexical, **BM25 fallback**, R4 centrality (value nodes) + supersession finalize, now scored through a `RetrievalPlan` (§7.1). `recall()` = the **baseline** plan, identical to 0.1.1 | `Retriever` trait + `HybridRetriever` + `RecallQuery{weights,seed,…}` |
+| Judgment / intent | **`RetrievalPlan` + a 3-tier router** (§7.1): external System-1 provider, hosted or self-hosted (`--features systemone`) → `OnboardHead` (logistic regression over the store's own embeddings, trained on the user's labels) → cue heuristic. Opt-in via `LORE_INTENT_ROUTING`; the floor is deterministic and never fails | routing on by default once recall@k per intent is measured (PLAN.md §5.4 J7); re-ranking (J5) and the extraction gate (J6) |
 | commit-provenance | **gix in the default build** — `Commit` nodes, `File`-`ChangedBy`, contemporaneous `commit` stamped on sessions (`same_git_tree` guard) | (was Beta; shipped early) |
 | Decision extraction | deterministic cue-phrase + noise/substance filter (`is_low_value_turn`); **`byo-llm` scaffolded** behind a feature | byo-llm wired into ingest; Pattern/DebtSignal |
 | Canvas | **hand-rolled Canvas2D force sim** in `frontend/app.js` (no build step) | vendored Cytoscape.js → Sigma.js, server-side layout precompute |
-| MCP | **real `rmcp` stdio server** behind `--features mcp` | + Streamable-HTTP transport, resources/prompt (planned) |
+| MCP | **real `rmcp` stdio server** behind `--features mcp`, six tools (`memory.context` + the five read/note tools) | + Streamable-HTTP transport, resources/prompt (planned) |
+| Transfer | **`lore export` / `lore import`** — a versioned JSONL bundle; merge is a content-addressed upsert (idempotent, union of two graphs), vectors rebased to the importer's embedder, `--dry-run` from a read-only snapshot (PLAN.md §5.5) | per-repo scoping; signed/attested bundles |
 | Parquet / DataFusion | not built | Beta analytical tier |
 
 Engine seams are **concrete types today** (`Store`, `MemGraph`, `BruteForceIndex`,
@@ -42,52 +47,61 @@ deferred until a second backend actually needs it.
 
 ## 1. System context
 
+[![loregraph system context](docs/images/architecture-system-context.png)](docs/images/architecture-system-context.png)
+
+<sub>Redrawn from the Mermaid source below. The drawing merges the three transcript
+sources into one read-only node, merges the SessionSource connectors with the repo
+crunch into one ingest stage, merges the axum/SPA and MCP surfaces with the developer
+and agent that consume them, and does not draw the planned Parquet/DataFusion tier —
+it is not built. Source:
+[`docs/images/architecture-system-context.html`](docs/images/architecture-system-context.html).
+The same topology as Mermaid, for diffing and for editing the drawing from:</sub>
+
 ```mermaid
 flowchart TB
   subgraph sources ["sources (read-only — the user's own data)"]
     cc["Claude Code JSONL<br/>~/.claude/projects/&lt;slug&gt;/*.jsonl"]
-    aid["aider history (markdown)"]
     cdx["Codex CLI rollouts (JSONL)"]
-    repo["repo + git history + ADRs/design docs"]
+    aid["aider history (markdown)"]
+    repo["repo + git history (gix)"]
   end
 
-  subgraph lore ["lore — single static musl binary (no external services)"]
+  subgraph lore ["lore — single static binary · CLI: index / serve / ask / mcp / doctor"]
     direction TB
-    ing["loregraph-ingest<br/>discover → read → lower → redact<br/>SessionSource seam → NormalizedEvent"]
-    wal[("WAL — CRC-framed, the ACK boundary")]
-    idx["background indexer (off hot path)<br/>structural extract → nodes/edges<br/>fuse chat↔code · embed (pure-Rust)"]
-    store[("redb store<br/>nodes · edges · adj · chash · vec · watermark")]
-    blobs[("content-addressed blob store (blake3)")]
-    pq[("time-partitioned Parquet (analytics, Beta)")]
-    mem["MemGraph (petgraph, rehydrated from redb)"]
-    ret["HybridRetriever — recall()<br/>semantic ∪ graph ∪ recency"]
-    api["axum API + embedded canvas SPA (rust-embed)"]
-    mcp["MCP read server (rmcp, stdio)"]
-    df["DataFusion SQL (Beta)"]
+    ing["SessionSource connectors (claude_code · codex · aider)<br/>discover → read → lower + redact → CanonicalSession"]
+    crunch["repo crunch — coderepo::scan + git::mine<br/>Repo/File/Symbol/Framework nodes · Commit + ChangedBy edges"]
+    st["Store::ingest_session / ingest_repo — synchronous<br/>decision extract (cue-phrase) · embed (DynEmbedder)<br/>→ WalRecord batch"]
+    wal[("WAL — CRC-framed<br/>append + fsync = the ACK boundary")]
+    mem["MemGraph (petgraph) + VectorIndex<br/>BruteForce (default) / HNSW (--features index-hnsw)"]
+    db[("redb store<br/>tables: nodes · edges · vectors · meta")]
+    ret["ask::recall() — semantic seeds · graph hop ·<br/>exact-lexical · BM25 fallback · supersession finalize"]
+    api["axum :7700 + canvas SPA (rust-embed)<br/>/v1/graph /v1/graph/neighbors /v1/search<br/>/v1/node/{id} /v1/timeline"]
+    mcp["MCP server — rmcp stdio (--features mcp)<br/>memory.search / recall_decision / related / timeline / note"]
+    pq[("Parquet + DataFusion analytics (planned — Beta)")]
   end
 
   agent["AI coding agent / MCP client"]
   human["developer (browser)"]
 
-  cc & aid & cdx --> ing --> wal -.background.-> idx
-  repo --> idx
-  idx --> store
-  idx --> blobs
-  idx --> pq
-  store --> mem --> ret
+  cc & cdx & aid --> ing --> st
+  repo --> crunch --> st
+  st --> wal
+  wal -->|"after fsync: apply batch"| mem
+  st -->|"save() — ONE redb txn, then truncate WAL"| db
+  db -->|"rehydrate on open (scan + WAL-tail replay)"| mem
+  mem --> ret
   ret --> api & mcp
-  store --> api
-  pq --> df --> api
   api --> human
   mcp -. "self-recall before re-asking" .-> agent
+  db -.-> pq
 ```
 
 **Altitude boundary (stated once).** loregraph is the session-memory / knowledge-graph
 layer; it is **not** a wire cache (that is recall, module 61 — it avoids re-*calling* the
 model; loregraph avoids re-*asking* the agent), **not** a trace/eval store (that is
 evald, module 62; loregraph *may* read through an evald store as one more source rather
-than re-ingesting spans), and **not** an MCP gateway (that is MCPd, module 58; loregraph
-is one MCP *server* MCPd can front and govern). They compose at different altitudes; no
+than re-ingesting spans), and **not** an MCP gateway (that is MCPdef, module 58; loregraph
+is one MCP *server* MCPdef can front and govern). They compose at different altitudes; no
 runtime coupling, no cross-workspace build dependency.
 
 ## 2. The store + crash-safe commit protocol
@@ -163,15 +177,17 @@ ordering:
 | `edges` | `u128(edge_key) → JSON(Edge)` | durable edge truth |
 | `vectors` | `u128 → raw little-endian f32 bytes` | vector sidecar; rehydrates `BruteForceIndex`. Raw bytes (not JSON) — formatting 256 floats/vector dominated `save()` |
 | `meta` | `"embedder" → JSON{id,dim}` | which embedder built the vectors; a mismatched embedder is **refused at open** |
+| `cursors` | `"<source>\u{1}<path>" → JSON(SourceCursor)` | per-transcript read state: offset, content fingerprint, next turn index, session header (§9.1) |
 
 Differences from the design above (deferred):
 - **No `adj` table** — adjacency is an **in-memory** `HashMap<NodeId, Vec<edge_idx>>` on
   `MemGraph` (O(degree) neighbor edges), rebuilt on rehydrate; redb isn't queried per hop.
 - **No `chash` table** — dedup is intrinsic: `NodeId = blake3(kind ‖ identity)`, so a
   re-ingested node simply upserts the same key. There's no separate content-hash index.
-- **No `cursors` / `watermark`** — the PoC **re-indexes in full** each run (idempotent via
-  the content-addressed ids). Incremental per-source cursors + a WAL watermark are the
-  design target; today the WAL is replayed whole on open and truncated after `save()`.
+- **`cursors` is present; a WAL `watermark` is not** — per-transcript cursors ship (§9.1), so a
+  refresh skips unchanged transcripts and tail-reads grown ones, and `save()` writes only the
+  delta (§9.2). The WAL itself is still replayed whole on open and truncated after `save()`;
+  a WAL watermark remains the design target.
 - The `vectors` value is raw f32 bytes; the embedder id/dim lives once in `meta`, not per
   vector.
 
@@ -284,24 +300,24 @@ sequenceDiagram
     participant FS as ~/.claude/projects · repo
     participant C as SessionSource connector
     participant R as loregraph-redact
-    participant W as Writer task
+    participant S as Store (synchronous)
     participant WAL as WAL (fsync)
-    participant IX as Background indexer
+    participant M as MemGraph + VectorIndex
     participant DB as redb store
     C->>FS: discover() — glob both <slug>/*.jsonl and <slug>/sessions/*.jsonl
-    C->>FS: read(src, since: Cursor) — skip already-read bytes/rows
-    FS-->>C: RawRecord (raw serde_json::Value retained, lossless)
+    C->>FS: read_session(file) — raw retained, lossless
     C->>C: lower() — lenient; unknown type -> MessageKind::Unknown, never Err
     C->>R: redact text BEFORE persist & BEFORE hashing
     R-->>C: <redacted:kind:blake3-8> tokens (dedup survives)
-    C->>W: NormalizedEvent (content-hashed)
-    W->>WAL: append [len][crc32][event] + fsync
-    WAL-->>W: durable — ACK taken here
-    Note over W,IX: ACK boundary — heavy work is downstream, off the hot path
-    WAL-->>IX: replay (background)
-    IX->>IX: structural extract · fuse chat↔code · embed
-    IX->>DB: ONE redb txn: graph tables + cursor watermark
-    Note over IX,DB: only then truncate WAL up to watermark
+    C-->>S: CanonicalSession (+ contemporaneous commit via git::timeline, same_git_tree guard)
+    S->>S: ingest_session — Session/Turn/Decision nodes + edges,<br/>embed inline (DynEmbedder) -> WalRecord batch
+    S->>WAL: append [len][crc32][record] per record + ONE fsync
+    WAL-->>S: durable — ACK taken here
+    S->>M: apply batch — content-addressed upserts (idempotent)
+    Note over S,DB: end of lore index — save() checkpoint
+    S->>DB: fold whole in-memory state in ONE redb txn (nodes/edges/vectors/meta)
+    S->>WAL: truncate — only after the redb commit succeeded
+    Note over M,DB: next open: rehydrate MemGraph from redb, then replay the WAL tail (no-op on re-apply)
 ```
 
 **Lenient + lossless parse contract** (the format-drift defense): (1) every event keeps
@@ -330,10 +346,14 @@ only behind the `treesitter` feature, the lone C dep) feed the same node/edge ty
 `link` stage emits the `Touches` fusion edges anchored at the contemporaneous commit,
 carried forward via gix blame/rename, marked `stale` rather than dropped.
 
-> **As-built ingest (`src/store.rs`, `src/ingest/claude_code.rs`, `src/git.rs`,
-> `src/decision.rs`):**
-> - **Connector**: Claude Code JSONL only (Codex/aider/Cursor are design targets). Lenient
->   parse, `MessageKind::Unknown` fallback, raw retained, redaction-on-ingest — as designed.
+> **As-built ingest (`src/store.rs`, `src/ingest/{claude_code,codex,aider}.rs`,
+> `src/git.rs`, `src/decision.rs`):**
+> - **Connectors**: Claude Code JSONL, Codex CLI rollout JSONL, and aider markdown
+>   (`.aider.chat.history.md`) all ship in the default build; Cursor is still the
+>   remaining design target. All three follow the same `SessionSource` seam
+>   (`discover → read → lower → redact`) — lenient parse, `MessageKind::Unknown`
+>   fallback, raw retained (aider retains the raw `{line_range, block}` since the
+>   markdown is lossy), redaction-on-ingest.
 > - **Decision extraction** is deterministic cue-phrase (`decision::extract`) plus T1
 >   filtering: `is_low_value_turn` drops slash-command/control noise (`<command-name>` …) so
 >   it never becomes a `Turn` node or decision, and a substance floor drops bare cue matches.
@@ -348,26 +368,32 @@ carried forward via gix blame/rename, marked `stale` rather than dropped.
 
 ## 5. The retrieval engine
 
-`Retriever::recall(RecallQuery) → RecallResult` fuses three signals — deterministic and
-unit-tested against a fixture corpus, default weights `semantic .45 / graph .35 /
-recency .20`.
+Recall fuses semantic, graph, and lexical signals — deterministic and unit-tested against
+a fixture corpus. As-built the entry point is the free function `ask::recall(store, query,
+k)` (`src/ask.rs`); the `Retriever` trait + weighted `RecallQuery` below are the design
+target (§0). The shipped path:
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant A as agent (MCP) / browser / lore ask
-    participant Rt as HybridRetriever
-    participant EI as EmbeddingIndex
-    participant GS as GraphStore
-    A->>Rt: recall(RecallQuery { seed, k, weights, include_superseded })
-    Rt->>Rt: resolve seeds — embed text + exact-match mentioned symbols/files
-    Rt->>EI: search(seed_vec, k*4)  (semantic candidates)
-    EI-->>Rt: Scored[]  (skipped if no vector index → lexical/BM25 fallback)
-    Rt->>GS: expand(seeds, hops=2, filter={Implements,DecidedIn,Supersedes,DerivedFrom,Mentions,Produced}, cap)
-    GS-->>Rt: structurally-relevant nodes (the ADR even if worded differently)
-    Rt->>Rt: score = w_sem·cos + w_graph·(1/path_len)·edge_weight + w_rec·decay + centrality prior
-    Rt->>Rt: supersession filter — drop Superseded (unless asked), promote superseder
-    Rt-->>A: ranked Evidence[] — each with `why` + citable provenance (session/turn/file + commit + hash)
+    participant R as ask::recall(store, query, k)
+    participant VI as VectorIndex (BruteForce / HNSW)
+    participant MG as MemGraph
+    A->>R: query text + k
+    alt vector index has entries
+        R->>R: embed the query (DynEmbedder — same backend that built the index)
+        R->>VI: search(qv, pool = max(40·k, 256))
+        VI-->>R: cosine-scored candidates
+        R->>R: R1 — keep value/chat nodes only;<br/>0.7·cos + 0.15·recency, × kind prior, + centrality (Decision/Implementation only)
+        R->>MG: neighbors(top-3 seeds, 1 hop)
+        MG-->>R: structurally-relevant nodes (0.35·seed + recency, × kind prior)
+        R->>MG: exact-lexical pass — code atoms (Symbol/File) enter only on an exact token match in the label
+    else no vector index / nothing hit
+        R->>MG: BM25 over node text (IDF-weighted, length-normalized), × kind prior — degraded flag when index is empty
+    end
+    R->>R: finalize — supersession redirect (superseded -> superseder), rank, truncate to k
+    R-->>A: Evidence[] — summary (T2) + why + citable provenance (session · commit · confidence)
 ```
 
 ```rust
@@ -493,6 +519,7 @@ pub trait Retriever: Send + Sync { fn recall(&self, q: &RecallQuery) -> Result<R
 | Vector index | `BruteForceIndex` (exact cosine, O(1) upsert) | HNSW (`index-hnsw`), usearch | ✅ brute force (default) + pure-Rust HNSW behind `index-hnsw` (recall@1 ≥ 0.98 vs oracle at 256-dim); usearch deferred |
 | `Embedder` | `HashEmbedder` (token-bag) | `StaticEmbedder` (GloVe word-vectors, **runtime-selected**, no dep); neural (candle) feature-gated | ✅ Hash + Static + neural (`--features neural`) |
 | Retriever | `ask::recall` free function (R1–R4) | — | ✅ shipped; not a trait yet |
+| **Judgment** | cue heuristic → `OnboardHead` (pure-Rust logistic regression, no new dep) | `SystemOne` provider — any server on the shared `POST /v1/systemone` protocol: hosted Jev, or a self-hosted `openjev`/`von` (`systemone`) | ✅ 0.2.0; the one seam that **is** an object-safe trait |
 
 The `SessionSource` and `SymbolExtractor` seams follow the same rule: connectors default
 to pure-Rust file/JSONL parsers (Cursor SQLite behind `cursor`), and symbol extraction
@@ -504,6 +531,84 @@ features add the MCP server and the LLM extractor; the `index-hnsw` (sublinear v
 and `neural` (candle embedder) features are implemented and opt-in; `treesitter` / DataFusion
 remain deferred.
 
+### 7.1 The judgment seam (0.2.0)
+
+The fifth seam is the only one built as the object-safe trait §7 sketches, because it is the
+only one that shipped with two real implementations on day one — a local classifier and a remote
+model — and because the remote one must be swappable without a rebuild.
+
+```rust
+/// Typed questions, answered with calibrated probabilities. `src/systemone.rs`.
+pub trait SystemOne: Send + Sync {
+    fn id(&self) -> &str;                                  // stamp this on anything persisted
+    fn ask(&self, ask: &Ask) -> anyhow::Result<Verdict>;
+}
+pub enum Question { Noul{..}, Choice{..}, Score{..} }       // yes/no · one-of-N · ordered levels
+pub enum Answer   { Noul{p}, Choice{choice,probabilities,confidence}, Score{score,legend,..} }
+```
+
+Three primitives are the whole surface, and they mirror the shared wire protocol 1:1 so the
+client is a serializer, not a translation layer. `build_request` / `parse_response` are pure and
+always compiled — the protocol is unit-tested with no key and no network, in the same discipline as
+the `byo-llm` extractor (`src/llm.rs`) — and `tests/systemone_server.rs` drives the client over a
+real socket against a stub server, which is the part pure functions cannot cover.
+
+**One client, many servers.** The protocol is implemented by the hosted service and by several
+independent self-hostable servers. `ProviderKind` is a **preset registry, not a dialect layer**: it
+supplies a default endpoint, a default model id, and whether a key is wanted, and nothing else. A
+test pins that the request bytes are identical across providers, so a server with no preset is
+reached by configuration alone. Four things make that work in practice, each of which was a real
+failure mode rather than a hypothetical:
+
+| Concern | What the client does |
+|---|---|
+| A local server takes **no key** | The key is not the on-switch (provider / endpoint / key, any one activates), and `Authorization` is sent only when a key exists — a keyless server can reject a token it cannot validate |
+| Operators export a **base URL** | `normalize_endpoint` appends `/v1/systemone`, and leaves an already-complete path alone, including behind a gateway prefix |
+| `localhost` is **not proxy-exempt** | A loopback or RFC1918 endpoint is built with `no_proxy()`, so a corporate/CI `HTTP(S)_PROXY` does not swallow the request |
+| Response shapes **diverge** | `choice` probabilities parse as an object *or* a positional array (labelled by the question's declared option order); `score` probabilities as an array *or* an index-keyed object, numerically ordered; a `noul` `confidence` the server reports wins over our derived `\|p−0.5\|·2` stand-in |
+
+Provider **detection** is deliberately narrow: it reads the project name out of the host, and
+never a port. Reading `:8000` as one project would send its model id to whatever was listening, so
+an unrecognized endpoint is `Custom`, which supplies no defaults and makes the operator state the
+model — an actionable error instead of a silently wrong request.
+
+Servers that implement the Choice/Score/Noul *idea* over a different API (encoder classifiers,
+logit readers, MLX/schema tools) are **not** reachable through this client and are not pretended
+to be; each would need its own `SystemOne` impl, which is what the trait is for.
+
+**The routing pipeline** (`src/intent.rs`):
+
+```mermaid
+flowchart LR
+    Q["query"] --> SW{"LORE_INTENT_ROUTING<br/>or --intent?"}
+    SW -->|no| BASE["RetrievalPlan::baseline()<br/>= the 0.1.1 pipeline"]
+    SW -->|yes| T1{"System-1 server<br/>configured?<br/>(hosted or self-hosted)"}
+    T1 -->|"choice ≥ threshold"| P["Intent"]
+    T1 -->|"absent · error · low conf"| T2{"OnboardHead<br/>trained?"}
+    T2 -->|"p ≥ threshold"| P
+    T2 -->|"absent · wrong embedder · low conf"| T3["cue heuristic<br/>(never fails)"]
+    T3 --> P
+    P --> PLAN["RetrievalPlan: weights · kind bias · pool · expansion"]
+    PLAN --> R["ask::recall_with_plan"]
+    BASE --> R
+```
+
+Three properties make this safe to add to a retrieval path that already works:
+
+- **The floor cannot fail.** The cue heuristic is the last tier and always answers; its worst
+  answer is `Exploratory`, whose plan is the baseline. So no configuration, outage, or
+  miscalibration can make recall *error* — only rank differently.
+- **A plan biases, it does not filter.** `RetrievalPlan::kind_bias` multiplies the §5.3 per-kind
+  priors rather than replacing them, so an intent re-orders the candidate set it was given.
+- **The head is embedder-pinned.** `OnboardHead` records the embedder id and width it was
+  trained under and refuses to predict against another — the same guard the store applies to its
+  `vectors` table. Comparing a query embedded by one backend against weights fitted on another
+  would look like a badly-tuned classifier rather than a misconfiguration.
+
+**On-disk footprint:** `<data_dir>/intent/labels.jsonl` (append-only; newest record per query
+wins, a torn final line is skipped) and `<data_dir>/intent/head.json`. Neither is in redb, so
+**no graph format version changes** and a 0.1.1 store opens unmodified.
+
 ## 8. Workspace shape
 
 loregraph ships as a **single crate** today; it graduates to a **standalone multi-crate
@@ -511,3 +616,121 @@ workspace** (`crates/loregraph-{core,ingest,coderepo,graph,embed,store,api,mcp,c
 outgrows one package. Each crate keeps the deps-free-default / feature-gated-heavy discipline,
 and the split is purely internal — the binary, CLI, and on-disk store are unchanged. See
 [`PLAN.md`](./PLAN.md) §8.
+
+## 9. Continuity — the incremental feed, snapshots, and the context pack
+
+Sections 2–7 describe how one process builds and queries the graph. This one describes what
+happens when there are **many** processes, over **many** sessions, some of which crash: the
+machinery that keeps a memory graph usable by a swarm of agents without re-reading history and
+without re-spending the tokens that history already cost.
+
+### 9.1 The incremental feed — cursors, tail reads, and partial records
+
+A `cursors` table records, per transcript, how far it was read (`offset`, always a record
+boundary), what the file looked like then (`len` + `prefix_hash`), and what the read learned
+(`next_index`, plus the session header). `ingest::plan_read` turns that into one of three
+actions:
+
+| Condition | Action |
+|---|---|
+| no cursor | `Full` — read everything |
+| `blake3(bytes[..offset]) == prefix_hash` and `offset == len` | **`Skip`** — provably unchanged; not parsed, not embedded |
+| `blake3(bytes[..offset]) == prefix_hash`, file grew, connector is `resumable()` | **`Tail`** — parse only the bytes after `offset` |
+| anything else (rewrite, truncation, replacement) | `Full` |
+
+Three properties make this safe rather than merely fast:
+
+- **The validity key is a content fingerprint, not `(mtime, size)`.** A same-size rewrite, a
+  restored timestamp (`cp -p`, a backup restore, a checkout) or a swapped file all leave
+  metadata identical — and aider *rewrites* its markdown history in place. Hashing a transcript
+  is trivial next to re-embedding it.
+- **A partial trailing record is never consumed.** `ingest::complete_lines` stops at the last
+  newline, so a transcript being written *right now* is read up to its last complete record and
+  the rest is picked up intact next time. This is what makes tailing a live session safe.
+- **Turn numbering is absolute.** `Turn::index` continues from the cursor, because node identity
+  is `session:index:hash(text)` — a restarted counter would fork every node in the file.
+
+A cursor may only ever cause *more* work, never less-than-correct work: every uncertain case
+widens to a full read, which is always correct because ids are content-addressed. `lore index
+--full` ignores cursors entirely.
+
+### 9.2 The delta checkpoint
+
+`Store::save()` writes only the ids mutated since the last checkpoint (tracked as records pass
+through `commit_mutations`, and seeded from WAL replay at open so crash-recovered records are
+not skipped). When nothing is dirty there is no write transaction at all, which is what makes a
+no-op refresh free enough to run from a hook.
+
+**Invariant: the delta checkpoint assumes an append-only graph.** A full rewrite implicitly
+drops whatever left memory; a delta rewrite does not. The first change that removes or merges
+nodes must land tombstones in the same commit, or deleted nodes survive in redb and reappear on
+the next rehydrate.
+
+### 9.3 Process model — one writer, any number of snapshot readers
+
+redb takes an **exclusive** lock for a writer and a **shared** one for a reader, and the
+exclusive lock excludes readers too. Two rules follow, and together they are the process model:
+
+- **A reader does not hold its lock.** `Store::open_read_only` rehydrates and then *drops* the
+  redb handle, keeping only the in-memory graph — which costs nothing, because the graph is
+  RAM-resident and redb is never consulted per query (§2.4). A long-lived reader therefore
+  never blocks `lore index`. Its snapshot ages instead; `Store::snapshot_is_stale` (a `stat`)
+  and `Store::reload` are how it catches up, and the MCP server refreshes before each tool call
+  so a read-only agent's memory is not frozen at process start.
+- **A writer holds its lock only while writing.** `lore watch` opens and closes the store per
+  tick rather than holding it for its life.
+
+Both open paths retry briefly on a lock conflict, so overlapping with someone's
+millisecond-long rehydrate delays a start rather than failing it.
+
+### 9.4 The note inbox — writes without the lock
+
+`memory.note` is the one write an agent makes, and a read-only agent must not lose it. In
+read-only mode `add_note` publishes the same CRC-framed records the WAL uses as a **complete,
+immutable segment**: written to `<data-dir>/inbox/.<name>.tmp`, fsynced, then renamed to
+`<name>.log` (and the directory fsynced, so the name survives a crash too). One segment per
+batch, not one long-lived append handle — that choice buys two things:
+
+- **A drained segment cannot be written into a hole.** With an append handle, a writer that
+  drains and deletes the segment leaves the agent appending to an unlinked inode: notes durable
+  nowhere, invisible to every future drain.
+- **There is no drain race.** A segment appears atomically and complete, so a writer can never
+  replay one that is half-written or that grows between its read and its delete.
+
+The next writer **drains** the inbox: replay → append to the main WAL (durable) → delete the
+segment only then, so a crash mid-drain re-drains and is a no-op. A segment that cannot be
+decoded is left in place with a warning, never deleted: no recovery path may discard the one
+node class with no upstream source.
+
+The writing agent applies its own note to its own in-memory graph, so it can recall what it just
+wrote (and `Store::reload` re-applies those records from memory, so refreshing a snapshot never
+costs it that note); other processes see it after the next drain.
+
+### 9.5 The context pack — a budgeted, resumable brief
+
+`ask::recall` answers "what do we know about X". `context::build` answers the question a session
+has when it *starts*: what was decided before me, and what changed since I last looked. One
+primitive, three surfaces — `lore context`, the MCP tool `memory.context`, `GET /v1/context`.
+
+- **A cursor.** Every pack carries `lore1:<scope>:<watermark>`; hand it back as `since` and the
+  reply carries only what changed. A corrupt, foreign or unparseable cursor degrades to a full
+  brief with `reset_reason` set — never an error, because a flaky session is the normal case.
+- **Ingest order, not content time.** The watermark is over `Node::ingested_ms` (stamped
+  centrally when a mutation becomes durable), not the content timestamps a node carries.
+  Indexing a two-year-old transcript today adds memory that is *new to the caller*, and a
+  content-time watermark would hide it forever.
+- **A token budget.** Sections have quotas, unclaimed budget is redistributed, and what did not
+  fit is **reported** per section rather than silently truncated. The watermark advances to the
+  state the pack observed, so a dropped item is not re-offered by the next delta — `dropped` is
+  the caller's signal to raise the budget.
+- **Deterministic rendering.** Same state + same request → identical bytes, so a brief stays in
+  the agent's prompt cache instead of invalidating it every call.
+- **Scope holds for every section.** Including `focus`, which is seeded by `ask::recall` — a
+  whole-store search with no notion of scope. Each hit is re-tested against the repo, by kind:
+  a decision's `scope`, a session's `repo`, a file's recomputed identity, and for a turn, symbol
+  or commit the repo of whatever contains it. Anything that cannot be shown to belong to the
+  requested repo is left out. Hand-written notes are the one deliberate exception — they are
+  scoped by topic, not by repo, and appear in every brief.
+
+Sessions are chained by a `Continues` edge (each session to the one it follows in the same repo,
+cross-agent), so "recent sessions" is a thread rather than a pile.

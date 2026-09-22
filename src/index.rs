@@ -5,7 +5,8 @@
 //! (the `recall-index` precedent from recall) behind the `index-hnsw` feature — same
 //! trait, sublinear search, no new dependency (PLAN.md §7).
 
-use std::collections::HashMap;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap};
 
 use crate::model::NodeId;
 use serde::{Deserialize, Serialize};
@@ -61,16 +62,82 @@ impl BruteForceIndex {
         &self.entries
     }
 
-    /// Top-`k` by cosine similarity, descending.
+    /// One vector by node id — the delta checkpoint's lookup, which writes only what changed
+    /// instead of walking every entry.
+    pub fn get(&self, id: NodeId) -> Option<&[f32]> {
+        self.pos.get(&id).map(|&i| self.entries[i].vec.as_slice())
+    }
+
+    /// Top-`k` by cosine similarity, **descending**.
+    ///
+    /// Selects into a bounded min-heap — O(N log k) — rather than sorting all N scored pairs
+    /// and truncating. `ask::recall` asks for a pool of `max(40·k, 256)` (`src/ask.rs`), so a
+    /// k=8 query used to sort every vector in the corpus to keep 320 of them.
+    ///
+    /// The retained k are then sorted before returning: a `BinaryHeap`'s backing array is
+    /// heap-ordered, not sorted (only the root is guaranteed), and the descending order here
+    /// is contract — `ask::recall` treats index position as rank when it seeds and slices the
+    /// candidate pool. That final sort is O(k log k), far below the O(N log N) it replaces.
     pub fn search(&self, q: &[f32], k: usize) -> Vec<(NodeId, f32)> {
-        let mut scored: Vec<(NodeId, f32)> = self
-            .entries
-            .iter()
-            .map(|e| (e.id, cosine(q, &e.vec)))
-            .collect();
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        scored.truncate(k);
-        scored
+        if k == 0 {
+            return Vec::new();
+        }
+        let mut heap: BinaryHeap<Reverse<Scored>> = BinaryHeap::with_capacity(k.min(self.len()) + 1);
+        for (seq, e) in self.entries.iter().enumerate() {
+            let cand = Scored { score: cosine(q, &e.vec), seq, id: e.id };
+            if heap.len() < k {
+                heap.push(Reverse(cand));
+            } else if heap.peek().is_some_and(|Reverse(weakest)| cand > *weakest) {
+                heap.pop();
+                heap.push(Reverse(cand));
+            }
+        }
+        let mut top: Vec<Scored> = heap.into_iter().map(|Reverse(c)| c).collect();
+        top.sort_unstable_by(|a, b| b.cmp(a)); // descending
+        top.into_iter().map(|c| (c.id, c.score)).collect()
+    }
+}
+
+/// A scored entry with a **total** order, so it can live in a `BinaryHeap`.
+///
+/// Ordering is score-ascending with insertion order as the tie-break, which reproduces exactly
+/// what the previous stable `sort_by` + `truncate` returned: equal scores keep entry order, so
+/// the same query against the same index gives the same ranking as before. `NaN` sorts lowest
+/// (it is evicted first) rather than comparing `Equal` to everything — a garbage vector can no
+/// longer displace a real hit.
+#[derive(Clone, Copy)]
+struct Scored {
+    score: f32,
+    /// Slot in `entries`; earlier wins a tie.
+    seq: usize,
+    id: NodeId,
+}
+
+impl PartialEq for Scored {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o) == Ordering::Equal
+    }
+}
+impl Eq for Scored {}
+impl PartialOrd for Scored {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Scored {
+    fn cmp(&self, o: &Self) -> Ordering {
+        let by_score = match self.score.partial_cmp(&o.score) {
+            Some(ord) => ord,
+            // Only reachable when one side is NaN: NaN is the smallest, ties among NaNs fall
+            // through to the sequence tie-break below.
+            None => match (self.score.is_nan(), o.score.is_nan()) {
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
+                _ => Ordering::Equal,
+            },
+        };
+        // Greater = better, so an *earlier* entry must compare greater on a tie.
+        by_score.then_with(|| o.seq.cmp(&self.seq))
     }
 }
 
@@ -154,6 +221,15 @@ impl VectorIndex {
             VectorIndex::Brute(b) => b.entries(),
             #[cfg(feature = "index-hnsw")]
             VectorIndex::Hnsw(h) => h.entries(),
+        }
+    }
+
+    /// One vector by node id — what the delta checkpoint writes instead of every entry.
+    pub fn get(&self, id: NodeId) -> Option<&[f32]> {
+        match self {
+            VectorIndex::Brute(b) => b.get(id),
+            #[cfg(feature = "index-hnsw")]
+            VectorIndex::Hnsw(h) => h.get(id),
         }
     }
 
@@ -314,6 +390,11 @@ mod hnsw {
         /// All indexed entries — borrowed for the redb checkpoint path (zero-copy).
         pub fn entries(&self) -> &[Entry] {
             &self.entries
+        }
+
+        /// One vector by node id — the delta checkpoint's lookup.
+        pub fn get(&self, id: NodeId) -> Option<&[f32]> {
+            self.pos.get(&id).map(|&i| self.entries[i].vec.as_slice())
         }
 
         fn next_unit(&mut self) -> f64 {
@@ -590,5 +671,98 @@ mod tests {
         // pos stays consistent: every id resolves to the right slot after replace.
         assert_eq!(ix.entries()[ix.pos[&1]].id, 1);
         assert_eq!(ix.entries()[ix.pos[&2]].id, 2);
+    }
+
+    /// Deterministic pseudo-random unit vectors — enough spread that every pairwise cosine is
+    /// distinct, so "the top-k" is unambiguous and an ordering bug can't hide behind a tie.
+    fn corpus(n: usize) -> Vec<(NodeId, Vec<f32>)> {
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        (0..n)
+            .map(|i| {
+                let v: Vec<f32> = (0..16)
+                    .map(|_| {
+                        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        ((s >> 33) as f32 / (1u32 << 31) as f32) - 0.5
+                    })
+                    .collect();
+                let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                (i as NodeId, v.into_iter().map(|x| x / norm).collect())
+            })
+            .collect()
+    }
+
+    /// The heap selection must agree exactly with the full-sort it replaced: same k ids, same
+    /// scores, same descending order.
+    #[test]
+    fn heap_topk_matches_a_full_sort() {
+        let mut ix = BruteForceIndex::new();
+        let items = corpus(500);
+        for (id, v) in &items {
+            ix.upsert(*id, v.clone());
+        }
+        let q = items[7].1.clone();
+
+        // The reference: score everything, stable-sort descending, truncate — the old body.
+        let mut reference: Vec<(NodeId, f32)> =
+            items.iter().map(|(id, v)| (*id, cosine(&q, v))).collect();
+        reference.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+
+        for k in [1usize, 2, 8, 40, 499, 500, 501] {
+            let got = ix.search(&q, k);
+            let want = &reference[..k.min(reference.len())];
+            assert_eq!(got.len(), want.len(), "k={k} returns min(k, N)");
+            for (i, (g, w)) in got.iter().zip(want).enumerate() {
+                assert_eq!(g.0, w.0, "k={k} rank {i}: id");
+                assert_eq!(g.1, w.1, "k={k} rank {i}: score");
+            }
+        }
+        assert!(ix.search(&q, 0).is_empty(), "k=0 selects nothing");
+    }
+
+    /// The contract is "descending", and callers (`ask::recall`) read index position as rank —
+    /// a heap's `into_vec()` would satisfy membership while quietly breaking order.
+    #[test]
+    fn results_are_sorted_descending_not_merely_heap_ordered() {
+        let mut ix = BruteForceIndex::new();
+        for (id, v) in corpus(200) {
+            ix.upsert(id, v);
+        }
+        let hits = ix.search(&corpus(1)[0].1, 32);
+        assert_eq!(hits.len(), 32);
+        assert!(
+            hits.windows(2).all(|w| w[0].1 >= w[1].1),
+            "scores must be non-increasing, got {:?}",
+            hits.iter().map(|h| h.1).collect::<Vec<_>>()
+        );
+    }
+
+    /// Ties resolve to entry order, exactly as the previous stable sort did — recall must not
+    /// reshuffle on a rebuild.
+    #[test]
+    fn ties_keep_insertion_order() {
+        let mut ix = BruteForceIndex::new();
+        for id in [10u128, 20, 30, 40] {
+            ix.upsert(id, vec![1.0, 0.0]); // identical vectors → identical scores
+        }
+        let ids: Vec<NodeId> = ix.search(&[1.0, 0.0], 2).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec![10, 20], "the earliest-inserted entries win a tie");
+    }
+
+    /// The `NaN` arm of `Scored::cmp` directly: a garbage vector must never displace a real
+    /// hit. The old `partial_cmp(...).unwrap_or(Equal)` made `NaN` compare equal to *every*
+    /// score, so where it landed was down to the sort's whims.
+    #[test]
+    fn nan_ranks_below_every_finite_score() {
+        let mut ix = BruteForceIndex::new();
+        ix.upsert(10, vec![0.9]);
+        ix.upsert(20, vec![f32::NAN]);
+        ix.upsert(30, vec![0.8]);
+        ix.upsert(40, vec![f32::NAN]);
+        let ids = |k| -> Vec<NodeId> { ix.search(&[1.0], k).into_iter().map(|(id, _)| id).collect() };
+
+        assert_eq!(ids(4), vec![10, 30, 20, 40], "finite descending, then NaN in entry order");
+        // Under a bounded k this runs both eviction branches: the NaN sitting at the heap root
+        // is evicted by a finite score, and a NaN candidate fails to displace one.
+        assert_eq!(ids(2), vec![10, 30], "the NaNs lose their slots to real hits");
     }
 }

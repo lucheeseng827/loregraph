@@ -5,6 +5,7 @@
 //! - `GET /v1/graph?limit=&types=`           — a bounded slice (canvas boot)
 //! - `GET /v1/graph/neighbors?id=&depth=`    — BFS neighborhood (anti-hairball on-open call)
 //! - `GET /v1/search?q=&k=`                  — ranked recall (degrades to lexical, never errors)
+//! - `GET /v1/context?repo=&focus=&since=&budget=` — the continuity brief (§9.5)
 //! - `GET /v1/node/{id}`                     — side-panel detail + provenance
 //! - `GET /v1/timeline?limit=`              — nodes by first-seen (time-scrub)
 //! - `*` fallback                            — the embedded SPA (see [`crate::ui`])
@@ -21,6 +22,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
 use crate::ask;
+use crate::context::{ContextPack, ContextRequest};
 use crate::model::{Edge, Node, NodeId, Provenance};
 use crate::store::Store;
 
@@ -116,6 +118,7 @@ pub fn build_router(store: Shared) -> Router {
         .route("/v1/graph", get(graph))
         .route("/v1/graph/neighbors", get(neighbors))
         .route("/v1/search", get(search))
+        .route("/v1/context", get(context))
         .route("/v1/node/{id}", get(node))
         .route("/v1/timeline", get(timeline))
         .fallback(crate::ui::serve_asset)
@@ -176,6 +179,28 @@ async fn graph(State(s): State<Shared>, Query(p): Query<GraphParams>) -> Json<Wi
         nodes: nodes.iter().map(|n| WireNode::from(*n)).collect(),
         edges,
     })
+}
+
+/// The continuity brief (§9.5) — the same pack `lore context` and the MCP `memory.context` tool
+/// return, over HTTP for anything that speaks neither.
+///
+/// A read: it takes no lock beyond the one this process already holds, so a swarm can poll it.
+async fn context(State(s): State<Shared>, Query(p): Query<ContextParams>) -> Json<ContextPack> {
+    let req = ContextRequest {
+        scope: p.repo,
+        focus: p.focus,
+        since: p.since,
+        budget_tokens: p.budget.unwrap_or(crate::context::DEFAULT_BUDGET).clamp(64, 32_000),
+    };
+    Json(crate::context::build(&s, &req))
+}
+
+#[derive(Deserialize)]
+struct ContextParams {
+    repo: Option<String>,
+    focus: Option<String>,
+    since: Option<String>,
+    budget: Option<usize>,
 }
 
 #[derive(Deserialize)]

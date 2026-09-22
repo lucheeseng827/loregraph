@@ -5,7 +5,7 @@
 //! [`NodeId`], and `neighbors()` is the bounded BFS that powers the canvas's neighbor-first
 //! (anti-hairball) expansion and the retriever's graph-proximity signal.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use petgraph::stable_graph::{NodeIndex, StableDiGraph};
 use petgraph::Direction;
@@ -18,6 +18,9 @@ pub struct MemGraph {
     ix: HashMap<NodeId, NodeIndex>,
     pub nodes: HashMap<NodeId, Node>,
     pub edges: Vec<Edge>,
+    /// Inverted token → node index over labels, maintained by `upsert_node`. Recall's lexical
+    /// pass reads it instead of scanning every node (see [`LabelIndex`]).
+    pub labels: LabelIndex,
     edge_keys: HashSet<(NodeId, NodeId, &'static str)>,
     /// node id → indices into `edges` incident to it (both directions). Lets `neighbors()`
     /// gather a node's induced edges without scanning all of `edges` (O(degree), not O(E)) —
@@ -49,10 +52,22 @@ impl MemGraph {
     /// Insert or merge a node. Preserves the earliest `first_seen_ms`, advances
     /// `last_updated_ms`, and merges attrs — so re-ingest never resets provenance time.
     pub fn upsert_node(&mut self, mut node: Node) {
+        // Label-index maintenance. A re-upsert normally carries the identical label (identity is
+        // content-addressed), so the common path indexes nothing and drops nothing.
+        let mut index_label = true;
+        let mut stale_label: Option<String> = None;
         if let Some(existing) = self.nodes.get(&node.id) {
+            if existing.label == node.label {
+                index_label = false;
+            } else {
+                stale_label = Some(existing.label.clone());
+            }
             node.first_seen_ms = existing.first_seen_ms.min(node.first_seen_ms);
             // last_updated_ms only moves forward, never backward on re-ingest.
             node.last_updated_ms = existing.last_updated_ms.max(node.last_updated_ms);
+            // Same for the store-side stamp: a replayed WAL record carries an older ingest time
+            // than the copy already in memory, and must not drag it backwards.
+            node.ingested_ms = existing.ingested_ms.max(node.ingested_ms);
             if node.body.is_empty() {
                 node.body = existing.body.clone();
             }
@@ -73,17 +88,27 @@ impl MemGraph {
             let nx = self.g.add_node(node.id);
             self.ix.insert(node.id, nx);
         }
+        if let Some(old) = stale_label {
+            self.labels.remove(node.id, &old);
+        }
+        if index_label {
+            self.labels.insert(node.id, &node.label);
+        }
         self.nodes.insert(node.id, node);
     }
 
     /// Insert an edge if both endpoints exist and the (from,to,kind) triple is new.
-    pub fn upsert_edge(&mut self, edge: Edge) {
+    ///
+    /// Returns the new edge's index in [`MemGraph::edges`] when one was added, or `None` when
+    /// it was rejected (a missing endpoint) or already present. The delta checkpoint keys off
+    /// that index — an edge the graph refused must not be written to redb as if it existed.
+    pub fn upsert_edge(&mut self, edge: Edge) -> Option<usize> {
         let key = (edge.from, edge.to, edge.kind.tag());
         if !self.ix.contains_key(&edge.from) || !self.ix.contains_key(&edge.to) {
-            return;
+            return None;
         }
         if !self.edge_keys.insert(key) {
-            return;
+            return None;
         }
         let (a, b) = (self.ix[&edge.from], self.ix[&edge.to]);
         self.g.add_edge(a, b, ());
@@ -97,6 +122,7 @@ impl MemGraph {
             self.superseded_by.insert(edge.to, edge.from);
         }
         self.edges.push(edge);
+        Some(idx)
     }
 
     /// Edge degree (incident edge count) — a cheap centrality proxy for the recall prior (R4).
@@ -174,6 +200,112 @@ impl MemGraph {
     }
 }
 
+/// Inverted index from a label token to the nodes carrying it.
+///
+/// Recall's exact-lexical pass used to iterate **every** node and `to_lowercase()` its label —
+/// a fresh `String` per node, per query, on the indexed path (so on every single recall, not
+/// just the fallback). This turns that into a range lookup per query term. It is built
+/// incrementally by [`MemGraph::upsert_node`], which means it is correct after a redb rehydrate,
+/// after a WAL replay, and after a live `memory.note` alike, with no separate build step.
+///
+/// **Matching is prefix-of-token**, not arbitrary substring. Because a query term is itself
+/// alphanumeric, the old `label_lc.contains(term)` could only ever match *within* one
+/// alphanumeric run of a label — so indexing those runs (plus their camel/Pascal sub-words,
+/// which is how code symbols carry their word boundaries) preserves every match that starts at
+/// a word boundary, and every match the tokenizer sees is one the scan would have seen too: no
+/// new false positives. The one case that no longer matches is a term starting *mid-word*
+/// (`voice` against `createInvoice`), which is a fragment nobody queries.
+///
+/// Every node is indexed, not just the kinds recall currently reads — which side of the graph
+/// is a "code atom" is retrieval policy (`ask::is_semantic_memory`), and callers filter.
+#[derive(Default)]
+pub struct LabelIndex {
+    by_token: BTreeMap<String, Vec<NodeId>>,
+}
+
+impl LabelIndex {
+    /// Node ids whose label carries a token starting with `term`. May yield the same id more
+    /// than once when several of its tokens match; callers that care should dedup.
+    pub fn matching<'a>(&'a self, term: &'a str) -> impl Iterator<Item = NodeId> + 'a {
+        self.by_token
+            .range(term.to_string()..)
+            .take_while(move |(t, _)| t.starts_with(term))
+            .flat_map(|(_, ids)| ids.iter().copied())
+    }
+
+    /// Distinct indexed tokens (test/diagnostic hook).
+    pub fn token_count(&self) -> usize {
+        self.by_token.len()
+    }
+
+    fn insert(&mut self, id: NodeId, label: &str) {
+        for t in label_tokens(label) {
+            self.by_token.entry(t).or_default().push(id);
+        }
+    }
+
+    fn remove(&mut self, id: NodeId, label: &str) {
+        for t in label_tokens(label) {
+            let Some(ids) = self.by_token.get_mut(&t) else { continue };
+            ids.retain(|x| *x != id);
+            if ids.is_empty() {
+                self.by_token.remove(&t);
+            }
+        }
+    }
+}
+
+/// A label's index terms: each alphanumeric run lowercased, plus that run's camel/Pascal
+/// sub-words (`createInvoice` → `createinvoice`, `create`, `invoice`). Snake, kebab, dot and
+/// path separators are already run boundaries. Single-character terms are dropped — a query
+/// term is always 2+ chars, so nothing 1 char long can ever be matched.
+fn label_tokens(label: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |s: &str| {
+        if s.len() > 1 {
+            let lc = s.to_lowercase();
+            if !out.contains(&lc) {
+                out.push(lc);
+            }
+        }
+    };
+    for run in label.split(|c: char| !c.is_alphanumeric()) {
+        if run.is_empty() {
+            continue;
+        }
+        push(run);
+        let subs = camel_words(run);
+        if subs.len() > 1 {
+            for s in subs {
+                push(s);
+            }
+        }
+    }
+    out
+}
+
+/// Split an identifier run at its camel/Pascal boundaries: a lowercase→uppercase transition
+/// (`createInvoice`), and the acronym tail (`HTTPServer` → `HTTP`, `Server`).
+fn camel_words(run: &str) -> Vec<&str> {
+    let chars: Vec<(usize, char)> = run.char_indices().collect();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for i in 1..chars.len() {
+        let (off, c) = chars[i];
+        let prev = chars[i - 1].1;
+        let boundary = (c.is_uppercase() && prev.is_lowercase())
+            || (c.is_uppercase()
+                && prev.is_uppercase()
+                && chars.get(i + 1).is_some_and(|(_, n)| n.is_lowercase()));
+        if boundary {
+            out.push(&run[start..off]);
+            start = off;
+        }
+    }
+    out.push(&run[start..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +349,63 @@ mod tests {
         assert_eq!(g.superseder_of(ci), None, "the head is not superseded");
         assert_eq!(g.degree(ai), 1, "one incident edge");
         assert_eq!(g.degree(bi), 2, "superseded by c, supersedes a");
+    }
+
+    fn hits(g: &MemGraph, term: &str) -> Vec<NodeId> {
+        let mut v: Vec<NodeId> = g.labels.matching(term).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    #[test]
+    fn label_index_finds_runs_camel_subwords_and_prefixes() {
+        let mut g = MemGraph::new();
+        let f = Node::new(NodeKind::File, "repo\u{1}src/payment_gateway.rs", "payment_gateway.rs", 10);
+        let s = Node::new(NodeKind::Symbol, "sym", "createInvoice", 20);
+        let h = Node::new(NodeKind::Symbol, "sym2", "HTTPServer", 30);
+        let (fi, si, hi) = (f.id, s.id, h.id);
+        g.upsert_node(f);
+        g.upsert_node(s);
+        g.upsert_node(h);
+
+        assert_eq!(hits(&g, "payment"), vec![fi], "snake-case run");
+        assert_eq!(hits(&g, "gateway"), vec![fi], "the run after the separator");
+        assert_eq!(hits(&g, "createinvoice"), vec![si], "the whole run, lowercased");
+        assert_eq!(hits(&g, "invoice"), vec![si], "camelCase sub-word");
+        assert_eq!(hits(&g, "http"), vec![hi], "acronym head");
+        assert_eq!(hits(&g, "server"), vec![hi], "acronym tail");
+        assert_eq!(hits(&g, "gate"), vec![fi], "a prefix of a token still matches");
+        assert!(hits(&g, "zzz").is_empty());
+        // A term that starts mid-word is the documented non-match (the scan used to find it).
+        assert!(hits(&g, "voice").is_empty());
+    }
+
+    #[test]
+    fn label_index_is_idempotent_and_drops_stale_labels() {
+        let mut g = MemGraph::new();
+        let n = Node::new(NodeKind::Decision, "identity", "use sled", 10);
+        let id = n.id;
+        g.upsert_node(n.clone());
+        g.upsert_node(n.clone()); // re-ingest — the graph's whole contract
+        assert_eq!(g.labels.matching("sled").count(), 1, "re-upsert must not duplicate postings");
+
+        let mut relabeled = n;
+        relabeled.label = "use redb".into();
+        g.upsert_node(relabeled);
+        assert_eq!(hits(&g, "sled"), Vec::<NodeId>::new(), "the old label stops matching");
+        assert_eq!(hits(&g, "redb"), vec![id], "the new one matches");
+        assert_eq!(g.labels.token_count(), 2, "and no empty token entries are left behind");
+    }
+
+    #[test]
+    fn label_tokens_are_the_matchable_terms() {
+        assert_eq!(label_tokens("payment_gateway.rs"), vec!["payment", "gateway", "rs"]);
+        assert_eq!(label_tokens("createInvoice"), vec!["createinvoice", "create", "invoice"]);
+        // Single-character runs can never be matched (query terms are 2+ chars) → not indexed.
+        assert_eq!(label_tokens("a b cd"), vec!["cd"]);
+        // No duplicate terms when the run is already one word.
+        assert_eq!(label_tokens("redb redb"), vec!["redb"]);
+        assert!(label_tokens("").is_empty());
     }
 }

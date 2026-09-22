@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>System context — read what the agents already wrote</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:   #f4f2ee;   /* bone */
+      --color-ink:     #1c1f26;   /* graphite */
+      --color-muted:   #4a5361;   /* slate */
+      --color-accent:  #a13d24;   /* oxide */
+      --font-sans:     'Geist', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+
+    .frame { max-width: 1280px; width: 100%; }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.5rem;
+    }
+
+    svg { width: 100%; min-width: 900px; display: block; }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Architecture · loregraph</p>
+    <h1>System context — read what the agents already wrote</h1>
+
+    <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="loregraph-title loregraph-desc">
+      <title id="loregraph-title">System context — read what the agents already wrote</title>
+      <desc id="loregraph-desc">Architecture diagram showing loregraph reading agent chat transcripts and a git repo read-only, extracting decisions and embedding them through a synchronous store into a CRC-framed write-ahead log, replaying into an in-memory graph and vector index persisted to redb, and answering recall queries over a browser canvas and an MCP server.</desc>
+      <defs>
+        <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4a5361"/></marker>
+        <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#a13d24"/></marker>
+        <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+      </defs>
+
+      <rect width="100%" height="100%" fill="#f4f2ee"/>
+
+      <!-- ============ Connectors ============ -->
+
+      <line x1="216" y1="192" x2="272" y2="192" stroke="#4a5361" stroke-width="1.2" marker-end="url(#arrow)"/>
+      <line x1="216" y1="340" x2="272" y2="340" stroke="#4a5361" stroke-width="1.2" marker-end="url(#arrow)"/>
+      <line x1="488" y1="192" x2="544" y2="192" stroke="#4a5361" stroke-width="1.4" marker-end="url(#arrow)"/>
+      <line x1="656" y1="264" x2="656" y2="304" stroke="#4a5361" stroke-width="1.4" marker-end="url(#arrow)"/>
+      <path d="M 768,364 H 788 Q 796,364 796,356 V 212 Q 796,204 804,204 H 824"
+            fill="none" stroke="#4a5361" stroke-width="1.2" marker-end="url(#arrow)"/>
+      <!-- Store::ingest -> redb : save() folds in-memory state in ONE txn -->
+      <path d="M 740,264 V 284 Q 740,292 748,292 H 892 Q 900,292 900,300 V 304"
+            fill="none" stroke="#4a5361" stroke-width="1.2" marker-end="url(#arrow)"/>
+      <!-- redb -> MemGraph : rehydrate on open (scan + WAL-tail replay) -->
+      <line x1="936" y1="304" x2="936" y2="264" stroke="#4a5361" stroke-width="1.2" marker-end="url(#arrow)"/>
+      <!-- MemGraph -> ask::recall : recall reads memory (routed right, around redb) -->
+      <path d="M 1048,200 H 1066 Q 1074,200 1074,208 V 504 Q 1074,512 1066,512 H 1048"
+            fill="none" stroke="#4a5361" stroke-width="1.2" marker-end="url(#arrow)"/>
+      <line x1="824" y1="512" x2="768" y2="512" stroke="#4a5361" stroke-width="1.4" marker-end="url(#arrow)"/>
+
+      <!-- ============ Arrow labels ============ -->
+
+      <rect x="492" y="172" width="48" height="12" rx="2" fill="#f4f2ee"/>
+      <text x="516" y="181" fill="#4a5361" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">NODES</text>
+
+      <rect x="666" y="270" width="64" height="12" rx="2" fill="#f4f2ee"/>
+      <text x="698" y="279" fill="#4a5361" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">WalRecord</text>
+
+      <rect x="806" y="274" width="56" height="12" rx="2" fill="#f4f2ee"/>
+      <text x="834" y="283" fill="#4a5361" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">REPLAY</text>
+
+      <rect x="818" y="286" width="44" height="12" rx="2" fill="#f4f2ee"/>
+      <text x="840" y="295" fill="#4a5361" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">SAVE</text>
+
+      <rect x="904" y="278" width="64" height="12" rx="2" fill="#f4f2ee"/>
+      <text x="936" y="287" fill="#4a5361" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">REHYDRATE</text>
+
+      <rect x="1050" y="424" width="48" height="12" rx="2" fill="#f4f2ee"/>
+      <text x="1074" y="433" fill="#4a5361" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">READS</text>
+
+      <rect x="772" y="492" width="48" height="12" rx="2" fill="#f4f2ee"/>
+      <text x="796" y="501" fill="#4a5361" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">RECALL</text>
+
+      <!-- ============ Nodes ============ -->
+
+      <!-- Agent transcripts (input) -->
+      <rect x="40" y="128" width="176" height="128" rx="6" fill="#f4f2ee"/>
+      <rect x="40" y="128" width="176" height="128" rx="6" fill="rgba(74,83,97,0.10)" stroke="#79818f" stroke-width="1"/>
+      <rect x="48" y="134" width="28" height="12" rx="2" fill="transparent" stroke="rgba(121,129,143,0.40)" stroke-width="0.8"/>
+      <text x="62" y="143" fill="#4a5361" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SRC</text>
+      <text x="128" y="176" fill="#1c1f26" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Agent transcripts</text>
+      <text x="128" y="196" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Claude Code JSONL</text>
+      <text x="128" y="212" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Codex CLI rollouts</text>
+      <text x="128" y="228" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">aider history (md)</text>
+      <text x="128" y="244" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">read-only, your data</text>
+
+      <!-- repo + git (input) -->
+      <rect x="40" y="288" width="176" height="104" rx="6" fill="#f4f2ee"/>
+      <rect x="40" y="288" width="176" height="104" rx="6" fill="rgba(74,83,97,0.10)" stroke="#79818f" stroke-width="1"/>
+      <rect x="48" y="294" width="24" height="12" rx="2" fill="transparent" stroke="rgba(121,129,143,0.40)" stroke-width="0.8"/>
+      <text x="60" y="303" fill="#4a5361" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">GIT</text>
+      <text x="128" y="332" fill="#1c1f26" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">repo + git</text>
+      <text x="128" y="352" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">gix history</text>
+      <text x="128" y="368" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">commits · changed files</text>
+
+      <!-- Ingest -->
+      <rect x="272" y="128" width="216" height="224" rx="6" fill="#f4f2ee"/>
+      <rect x="272" y="128" width="216" height="224" rx="6" fill="#ffffff" stroke="#1c1f26" stroke-width="1"/>
+      <rect x="280" y="134" width="44" height="12" rx="2" fill="transparent" stroke="rgba(28,31,38,0.40)" stroke-width="0.8"/>
+      <text x="302" y="143" fill="#1c1f26" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">INGEST</text>
+      <text x="380" y="176" fill="#1c1f26" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Ingest</text>
+      <text x="380" y="200" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">SessionSource connectors</text>
+      <text x="380" y="216" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">claude_code · codex · aider</text>
+      <text x="380" y="232" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">discover → read</text>
+      <text x="380" y="248" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">lower + redact → Canonical</text>
+      <text x="380" y="280" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">repo crunch — scan + mine</text>
+      <text x="380" y="296" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Repo/File/Symbol nodes</text>
+      <text x="380" y="312" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Commit + ChangedBy edges</text>
+
+      <!-- Store::ingest (FOCAL 1) -->
+      <rect x="544" y="128" width="224" height="136" rx="6" fill="#f4f2ee"/>
+      <rect x="544" y="128" width="224" height="136" rx="6" fill="rgba(161,61,36,0.10)" stroke="#a13d24" stroke-width="1"/>
+      <rect x="552" y="134" width="40" height="12" rx="2" fill="transparent" stroke="rgba(161,61,36,0.50)" stroke-width="0.8"/>
+      <text x="572" y="143" fill="#a13d24" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">STORE</text>
+      <text x="656" y="180" fill="#1c1f26" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Store::ingest</text>
+      <text x="656" y="204" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">synchronous</text>
+      <text x="656" y="220" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">decision extract (cue-phrase)</text>
+      <text x="656" y="236" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">embed (DynEmbedder)</text>
+      <text x="656" y="252" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">→ WalRecord batch</text>
+
+      <!-- WAL (store) -->
+      <rect x="544" y="304" width="224" height="120" rx="6" fill="#f4f2ee"/>
+      <rect x="544" y="304" width="224" height="120" rx="6" fill="rgba(28,31,38,0.05)" stroke="#4a5361" stroke-width="1"/>
+      <rect x="552" y="310" width="28" height="12" rx="2" fill="transparent" stroke="rgba(74,83,97,0.50)" stroke-width="0.8"/>
+      <text x="566" y="319" fill="#4a5361" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">WAL</text>
+      <text x="656" y="352" fill="#1c1f26" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">WAL</text>
+      <text x="656" y="376" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">CRC-framed</text>
+      <text x="656" y="392" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">append + fsync</text>
+      <text x="656" y="408" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">= the ACK boundary</text>
+
+      <!-- MemGraph + index (store) -->
+      <rect x="824" y="128" width="224" height="136" rx="6" fill="#f4f2ee"/>
+      <rect x="824" y="128" width="224" height="136" rx="6" fill="rgba(28,31,38,0.05)" stroke="#4a5361" stroke-width="1"/>
+      <rect x="832" y="134" width="28" height="12" rx="2" fill="transparent" stroke="rgba(74,83,97,0.50)" stroke-width="0.8"/>
+      <text x="846" y="143" fill="#4a5361" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">MEM</text>
+      <text x="936" y="180" fill="#1c1f26" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">MemGraph + index</text>
+      <text x="936" y="204" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">petgraph</text>
+      <text x="936" y="220" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">VectorIndex: BruteForce</text>
+      <text x="936" y="236" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">or HNSW (feature)</text>
+
+      <!-- redb (store) -->
+      <rect x="824" y="304" width="224" height="120" rx="6" fill="#f4f2ee"/>
+      <rect x="824" y="304" width="224" height="120" rx="6" fill="rgba(28,31,38,0.05)" stroke="#4a5361" stroke-width="1"/>
+      <rect x="832" y="310" width="32" height="12" rx="2" fill="transparent" stroke="rgba(74,83,97,0.50)" stroke-width="0.8"/>
+      <text x="848" y="319" fill="#4a5361" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">REDB</text>
+      <text x="936" y="352" fill="#1c1f26" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">redb store</text>
+      <text x="936" y="376" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">nodes · edges</text>
+      <text x="936" y="392" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">vectors · meta</text>
+
+      <!-- ask::recall (FOCAL 2) -->
+      <rect x="824" y="456" width="224" height="112" rx="6" fill="#f4f2ee"/>
+      <rect x="824" y="456" width="224" height="112" rx="6" fill="rgba(161,61,36,0.10)" stroke="#a13d24" stroke-width="1"/>
+      <rect x="832" y="462" width="28" height="12" rx="2" fill="transparent" stroke="rgba(161,61,36,0.50)" stroke-width="0.8"/>
+      <text x="846" y="471" fill="#a13d24" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">ASK</text>
+      <text x="936" y="500" fill="#1c1f26" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">ask::recall()</text>
+      <text x="936" y="524" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">semantic seeds · graph hop</text>
+      <text x="936" y="540" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">exact-lexical · BM25 fallback</text>
+      <text x="936" y="556" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">supersession finalize</text>
+
+      <!-- Surfaces (external) -->
+      <rect x="328" y="456" width="440" height="112" rx="6" fill="#f4f2ee"/>
+      <rect x="328" y="456" width="440" height="112" rx="6" fill="rgba(28,31,38,0.03)" stroke="rgba(28,31,38,0.30)" stroke-width="1"/>
+      <rect x="336" y="462" width="28" height="12" rx="2" fill="transparent" stroke="rgba(28,31,38,0.22)" stroke-width="0.8"/>
+      <text x="350" y="471" fill="#4a5361" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">OUT</text>
+      <text x="548" y="500" fill="#1c1f26" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Surfaces</text>
+      <text x="548" y="524" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">axum :7700 + canvas SPA (rust-embed) → developer</text>
+      <text x="548" y="540" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">MCP stdio (rmcp) → AI coding agent</text>
+      <text x="548" y="556" fill="#4a5361" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">/v1/graph /v1/search /v1/node /v1/timeline</text>
+
+      <!-- ============ Legend ============ -->
+
+      <line x1="40" y1="604" x2="1240" y2="604" stroke="rgba(28,31,38,0.12)" stroke-width="0.8"/>
+      <text x="40" y="620" fill="#4a5361" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">LEGEND</text>
+
+      <rect x="40" y="640" width="14" height="10" rx="2" fill="rgba(161,61,36,0.10)" stroke="#a13d24" stroke-width="1"/>
+      <text x="60" y="648" fill="#4a5361" font-size="8.5" font-family="'Geist', sans-serif">Focal · the write and the read</text>
+
+      <rect x="340" y="640" width="14" height="10" rx="2" fill="#ffffff" stroke="#1c1f26" stroke-width="1"/>
+      <text x="360" y="648" fill="#4a5361" font-size="8.5" font-family="'Geist', sans-serif">Ingest stage</text>
+
+      <rect x="520" y="640" width="14" height="10" rx="2" fill="rgba(28,31,38,0.05)" stroke="#4a5361" stroke-width="1"/>
+      <text x="540" y="648" fill="#4a5361" font-size="8.5" font-family="'Geist', sans-serif">Store</text>
+
+      <rect x="650" y="640" width="14" height="10" rx="2" fill="rgba(74,83,97,0.10)" stroke="#79818f" stroke-width="1"/>
+      <text x="670" y="648" fill="#4a5361" font-size="8.5" font-family="'Geist', sans-serif">Source on disk</text>
+
+      <rect x="840" y="640" width="14" height="10" rx="2" fill="rgba(28,31,38,0.03)" stroke="rgba(28,31,38,0.30)" stroke-width="1"/>
+      <text x="860" y="648" fill="#4a5361" font-size="8.5" font-family="'Geist', sans-serif">Consumer surface</text>
+
+      <line x1="1040" y1="645" x2="1068" y2="645" stroke="#4a5361" stroke-width="1.2" marker-end="url(#arrow)"/>
+      <text x="1076" y="648" fill="#4a5361" font-size="8.5" font-family="'Geist', sans-serif">In-process</text>
+    </svg>
+  </div>
+</body>
+</html>

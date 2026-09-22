@@ -201,7 +201,7 @@ features.
 |---|---|---|---|---|
 | **Claude Code** | `~/.claude/projects/<slug>/*.jsonl`, parentUuid **tree** (not list); slug = cwd with `/`→`-` | ByteOffset | **MVP** (well-supported) | default |
 | **Codex CLI** | `~/.codex/sessions/YYYY/MM/DD/rollout-<ISO>-<UUID>.jsonl`; `{timestamp,type,payload}` | ByteOffset | ✅ landed (`src/ingest/codex.rs`) | default |
-| **aider** | `.aider.chat.history.md` + `.aider.input.history` (+ `.aider.llm.history` if present) | ByteOffset | MVP-2 | default |
+| **aider** | `.aider.chat.history.md` + `.aider.input.history` (+ `.aider.llm.history` if present) | ByteOffset | ✅ landed (`src/ingest/aider.rs`) | default |
 | **Cursor / Cline** | `state.vscdb` SQLite (`cursorDiskKV`); Cline `globalStorage/saoudrizwan.claude-dev/` | RowId/BubbleId | best-effort | `cursor` |
 | **OpenRouter proxy** | `lore proxy` axum pass-through, logs locally | GenerationId | best-effort | `proxy` |
 | **OpenRouter export** | Activity CSV (likely aggregate-only) + content if logging enabled | GenerationId | best-effort | `openrouter` |
@@ -409,6 +409,126 @@ network + a model or API key, so each is its own verified PR rather than part of
 deterministic set. (**Supersedes drift detection** has since landed — `detect_supersessions`,
 high-precision explicit-`instead of` only — making the R4 filter fire automatically.)
 
+### 5.4 The judgment seam + intent routing (0.2.0)
+
+§5.3 raised recall quality by making the **one** pipeline better. 5.4 accepts that there is no
+one pipeline: the queries an agent sends have different *shapes*, and a fixed weighting answers
+some of them by accident.
+
+| The question | What actually answers it | What the fixed pipeline does |
+|---|---|---|
+| "what did we decide about retries" | a `Decision` + rationale; age is irrelevant | ✅ its best case |
+| "how is the WAL implemented" | an `Implementation` **and** the `File`/`Symbol` it names | under-expands the graph leg |
+| "which commit introduced this" | a `Commit`, a `File`, the session behind it | ranks `Commit` at 0.5 prior |
+| "what happened yesterday" | newest-first `Session`/`Turn` — recency *is* the ranking | recency is a 0.15 tiebreak |
+| "where was I on the auth module" | what is settled vs. still open | no notion of "still open" |
+| "find `create_invoice`" | that `Symbol`, first | `Symbol` prior is 0.3, the floor |
+
+**The shape of the fix.** Classify the query into an `Intent`, derive a `RetrievalPlan`
+(fusion weights + a per-kind bias *on top of* the §5.3 priors + pool size + expansion breadth),
+and score with that plan. A plan can re-order what the baseline found; it can never conjure a
+candidate the baseline scored at zero. `Intent::Exploratory` + `RetrievalPlan::baseline()` is
+the §5.3 pipeline **exactly**, and remains the default.
+
+**Where the judgment comes from — three tiers, each optional above the floor.** The provider
+question is the same class of question in all three cases: a *typed* one, answered with a
+probability, not a generated sentence. `src/systemone.rs` is the provider-agnostic contract for
+that (`Noul` yes/no · `Choice` one-of-N · `Score` ordered levels), so a second provider is
+configuration rather than a rewrite.
+
+**One protocol, many servers.** The `POST /v1/systemone` protocol Jev published is implemented by
+a family of independent, self-hostable servers, and loregraph reaches all of them through one
+client. `ProviderKind` carries *only* what actually differs — default endpoint, default model id,
+whether a key is wanted — and is a **preset registry, not a dialect layer**: the request bytes are
+identical across providers (pinned by a test), so a server nobody has heard of works by setting
+`LORE_SYSTEMONE_ENDPOINT` and needs no code.
+
+| Tier | Providers | How |
+|---|---|---|
+| **Wire-compatible** (works today) | hosted Jev; self-hosted `openjev`, `von`, and any other server on the same endpoint | presets for the three named; everything else via `LORE_SYSTEMONE_ENDPOINT` + `LORE_SYSTEMONE_MODEL` |
+| **Interface-compatible only** (not reachable through this client) | encoder classifiers, logit readers, MLX/schema-based local tools — same Choice/Score/Noul *idea*, different API | each needs its own `SystemOne` impl. That is what the trait is for, and why the protocol lives in `parse_response`, not in the seam |
+
+**A key is no longer the on-switch.** Only the hosted provider requires one; a local `von` takes
+none. Activation is "provider, endpoint **or** key is set", and an `Authorization` header is sent
+only when a key exists — a keyless server can reject a token it cannot validate. What is preserved
+is the part that matters: an install nobody configured makes no network call. A loopback or
+private-network endpoint also **bypasses any `HTTP(S)_PROXY`** from the environment, since
+`localhost` is not implicitly proxy-exempt and a proxied environment would otherwise fail to reach
+a local server.
+
+| # | Tier | Needs | Status |
+|---|---|---|---|
+| J1 | **System-1 provider** — a `choice` question to a typed-judgment model (~70–500 ms, calibrated probabilities, no text generation), hosted or self-hosted | network; a key only for the hosted one; `--features systemone` | ✅ 0.2.0 — contract + client + presets; `build_request`/`parse_response` unit-tested with no key, and the client exercised over a real socket against a stub server |
+| J2 | **`Intent` + `RetrievalPlan`** + plan-aware `ask::recall_with_plan` | nothing | ✅ 0.2.0 |
+| J3 | **Onboard head** — multinomial logistic regression over the store's own 256-dim query embeddings, trained on the *user's own* labelled queries (`lore intent label` / `train`); air-gapped, zero new dependencies, milliseconds to fit | nothing | ✅ 0.2.0 |
+| J4 | **Feedback capture** — which evidence a caller actually used becomes a label, closing the finetune loop without anyone hand-labelling | nothing | ⏳ staged |
+| J5 | **Evidence re-ranking** — one `score` fan-out over the candidate pool, replacing prior-based ordering with a judged one. Economically new: at ~$0.04/MTok in and free out, judging 40 candidates costs what an autoregressive reranker costs for one | J1 | ⏳ staged |
+| J6 | **Decision-extraction gate** — a `noul` ("does this turn record a durable decision?") in front of the §5.3 T3 `byo-llm` call, so the expensive generator only sees turns that passed a cheap classifier | J1 | ⏳ staged |
+| J7 | **Measurement** — a labelled query set + recall@k per intent, published in BENCHMARKS.md. **The gate for turning routing on by default** | J2 | ⏳ staged |
+
+**The floor is deterministic, and it is the default.** Tier order is J1 → J3 → cue heuristic,
+and every tier is gated on confidence (default 0.6): an unconfident or failed judgment is
+discarded and the next tier down answers. The cue heuristic never fails, so classification
+cannot fail. A provider that is down, slow, unauthorized, or returns an unknown class costs a
+`debug` line and nothing else.
+
+**Default-off until measured.** `ask::recall` runs the baseline plan unless routing is
+explicitly enabled (`LORE_INTENT_ROUTING=1`) or an intent is passed (`lore ask --intent`).
+Routing changes ranking, and a ranking change ships on evidence — J7 — not on plausibility.
+With routing off, no classifier runs, no key is read, and no extra vector is embedded, so the
+default path's latency is unchanged.
+
+**Air-gap invariant, restated.** `systemone` is opt-in and reuses the `reqwest` dependency the
+T3 extractor already carries. In a binary built without it, `systemone::from_env()` returns
+`None` whatever the environment says — the default build cannot be made to talk to the network
+by exporting a variable. Widening from one vendor to a family of self-hostable servers does not
+weaken this; if anything it strengthens the beachhead case, since a `von` or `openjev` container
+inside the perimeter is a judgment provider an air-gapped shop can actually run.
+
+### 5.5 The portable bundle — how a graph leaves the machine (0.2.0)
+
+Everything above builds a graph *here*. Nothing moved one. The only transfer story was
+"copy the `--data-dir`" — byte-level, version-locked, all-or-nothing, and impossible to merge.
+
+**A file, not a server.** loregraph is local by construction and the beachhead cannot upload a
+transcript anywhere, so "share my graph" has to mean an artifact you hand someone:
+`lore export --out team.lorebundle` → send it however you already send files → `lore import`.
+No service, no account, no network.
+
+**Merging is an upsert, not a reconciliation.** Node identity is `blake3(kind ‖ identity)`
+(§2.2), so the graph is a set of content-addressed facts — a join semilattice for everything
+except deletion, which loregraph does not do. Importing twice changes nothing; two people's
+graphs join by union; two contradictory decisions produce two nodes and the existing
+`Supersedes` machinery settles them. **There is no merge conflict to get wrong**, and that is
+the property that makes this cheap rather than a distributed-systems project.
+
+**What is actually worth sending.** Most of a graph is derived and rebuildable — but only from
+transcripts and a repo that live on the *sender's* machine, so a recipient can rebuild nothing.
+And three things can never be rebuilt by anyone: manual `memory.note` entries (no upstream
+source — they were typed), the intent labels (§5.4 J3), and the trained head fitted from them.
+Hence two scopes: `all` (the working graph, so the recipient gets memory that performs) and
+`authored` (only the irreplaceable part — small, and the honest unit of "my knowledge").
+
+**Embeddings are rebased, not trusted.** A vector means nothing outside its own embedder, and
+the store refuses a mismatch at open (§2.4). A bundle therefore carries which nodes *had* a
+vector rather than the values, and the importer recomputes with its own embedder — so a bundle
+is portable across embedders instead of being importable only by someone running yours.
+`--with-vectors` carries them for the same-embedder case, and import discards a foreign
+embedder's values rather than failing. The trained head is pinned the same way: it installs
+under a matching embedder, else it is skipped with a pointer to `lore intent train`.
+
+**Format.** JSONL — line 1 a manifest, every later line one record. The dullest format
+available: streamable, `grep`-able, diffable in review. It carries **its own** version,
+independent of the store's on-disk format, because an artifact people send each other needs a
+compatibility promise that does not move when the store's internals do. A newer bundle is
+refused with advice rather than half-read; a corrupt body line is counted and reported, never
+silently dropped.
+
+**Inspect before trusting.** `lore import --dry-run` prints the manifest, the sender's stated
+attribution (a claim, never verified), how many nodes are genuinely new versus already known,
+and the vector work that would happen — from a read-only snapshot, so it can be run while an
+agent is using the graph.
+
 ## 6. Canvas GUI
 
 **Ships exactly like evald (evald):** vanilla-JS SPA in `frontend/`, embedded via
@@ -574,6 +694,32 @@ Build steps:
 
 **OUT** (each named, not dropped): aider/Cursor adapters; tree-sitter; DataFusion. (Codex
 adapter and the BYO-key LLM extractor have since landed behind their features.)
+
+### 0.2.0 — the judgment seam (current)
+
+**The demo:** `lore intent classify "what happened yesterday"` → `timeline`; `lore intent label`
+a handful of your own queries → `lore intent train` → the onboard head routes your phrasing, no
+network; and with `--features systemone` pointed at a System-1 server — the hosted one, or a
+`von`/`openjev` container of your own — that routes it instead, degrading to the head and then to
+cue phrases if it is unavailable.
+
+**IN:** the portable bundle — `lore export` / `lore import`, a versioned JSONL format, scope
+selection, upsert merge, embedder rebasing and `--dry-run` (§5.5); the `SystemOne` contract + a
+client for the shared `/v1/systemone` protocol with presets
+for the hosted and self-hosted providers, keyless operation, endpoint normalization and
+local-endpoint proxy bypass (J1); `Intent`/`RetrievalPlan` +
+`recall_with_plan` (J2); the onboard head + append-only labels + `lore intent
+status/classify/label/train` (J3); `lore ask --intent`; the `intent`/`routed_by` stamps on
+`RecallResult` (absent on the baseline path, so the wire shape is unchanged for existing
+consumers).
+
+**OUT** (named, not dropped): J4 feedback capture, J5 re-ranking, J6 the extraction gate,
+J7 the measurement that gates routing-on-by-default. Routing is **opt-in** in 0.2.0.
+
+**Invariants this phase must not break:** the default build stays pure-Rust and network-free;
+`RetrievalPlan::baseline()` recall is identical to 0.1.1's (pinned by a test that compares both
+paths hit-for-hit and score-for-score); no on-disk graph format change — the head and the labels
+are their own files under `<data_dir>/intent/`, so a store written by 0.1.1 opens unchanged.
 
 ### Beta — v0.5.0
 

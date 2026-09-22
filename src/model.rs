@@ -83,6 +83,10 @@ pub enum EdgeKind {
     Supersedes,
     Mentions,
     DerivedFrom,
+    /// Session lineage: `from` is the session that follows `to` in the same scope
+    /// (`ARCHITECTURE.md` §9.5). What turns a pile of isolated sessions into a chain a resuming
+    /// agent can walk.
+    Continues,
     // fusion (repo ↔ chat)
     Touches,
     Produced,
@@ -108,6 +112,7 @@ impl EdgeKind {
             Supersedes => "supersedes",
             Mentions => "mentions",
             DerivedFrom => "derived_from",
+            Continues => "continues",
             Touches => "touches",
             Produced => "produced",
             Contains => "contains",
@@ -160,6 +165,17 @@ pub struct Node {
     pub attrs: BTreeMap<String, String>,
     pub first_seen_ms: i64,
     pub last_updated_ms: i64,
+    /// When the **store** last wrote this node, as opposed to when the thing it describes
+    /// happened. Stamped centrally by the commit path, never by a caller.
+    ///
+    /// This exists because `first_seen_ms`/`last_updated_ms` are *content* times — a decision
+    /// made in May keeps May's timestamps however long after it is indexed — and a continuity
+    /// cursor (`context.rs`) needs the opposite: ingest order. Without it, indexing an old
+    /// transcript today would add memory that sorts *below* every existing watermark, so every
+    /// resuming session would silently never see it. `0` means "written before this field
+    /// existed"; readers fall back to `last_updated_ms` there.
+    #[serde(default)]
+    pub ingested_ms: i64,
 }
 
 impl Node {
@@ -174,6 +190,19 @@ impl Node {
             attrs: BTreeMap::new(),
             first_seen_ms: now_ms,
             last_updated_ms: now_ms,
+            // Stamped by `Store::commit_mutations` when the node actually becomes durable, so
+            // no construction site can forget it or set it to a content time by accident.
+            ingested_ms: 0,
+        }
+    }
+
+    /// The store's view of when this node last changed: ingest time when known, falling back to
+    /// the content time for nodes written before `ingested_ms` existed.
+    pub fn observed_ms(&self) -> i64 {
+        if self.ingested_ms > 0 {
+            self.ingested_ms
+        } else {
+            self.last_updated_ms
         }
     }
     pub fn with_body(mut self, body: impl Into<String>) -> Self {

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
-use super::SessionSource;
+use super::{complete_lines, Resume, SessionSlice, SessionSource};
 use crate::model::{AgentKind, CanonicalSession, MessageKind, Turn};
 use crate::redact;
 
@@ -64,118 +64,154 @@ impl SessionSource for Codex {
     }
 
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
-        let text = std::fs::read_to_string(path)
+        let bytes = std::fs::read(path)
             .with_context(|| format!("reading transcript {}", path.display()))?;
+        Ok(parse(path, &bytes, None).session)
+    }
 
-        // `rollout-<ISO>-<UUID>` → keep the trailing canonical UUID (its own hyphens mean a
-        // naive `rsplit_once('-')` would keep only the last group). Validate the 36-char
-        // `8-4-4-4-12` shape; else fall back to the last hyphen-group, else the whole stem.
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown");
-        let native_session_id = stem
-            .get(stem.len().saturating_sub(36)..)
-            .filter(|u| {
-                u.len() == 36
-                    && u.bytes().enumerate().all(|(i, b)| match i {
-                        8 | 13 | 18 | 23 => b == b'-',
-                        _ => b.is_ascii_hexdigit(),
-                    })
-            })
-            .or_else(|| stem.rsplit_once('-').map(|(_, suffix)| suffix).filter(|u| u.len() >= 8))
-            .unwrap_or(stem)
-            .to_string();
+    /// Codex appends rollout records for the life of a session, so a byte offset is a valid
+    /// resume point (same reasoning as the Claude Code connector).
+    fn resumable(&self) -> bool {
+        true
+    }
 
-        let mut turns: Vec<Turn> = Vec::new();
-        let mut repo_root: Option<String> = None;
-        let mut commit: Option<String> = None;
-        let mut connector_version: Option<String> = None;
-        let mut started_at_ms: Option<i64> = None;
+    fn read_slice(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        resume: Option<&Resume>,
+    ) -> anyhow::Result<SessionSlice> {
+        Ok(parse(path, bytes, resume))
+    }
+}
 
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue; // lenient: skip a torn/corrupt line, never fatal
-            };
-            // Era drift: some records nest the meat under `payload`, some are flat. Probe both.
-            let null = serde_json::Value::Null;
-            let payload = v.get("payload").unwrap_or(&v);
+/// Parse a rollout from `bytes`, optionally resuming after an earlier read. Session-level
+/// context is seeded from the resume header — a tail read may never see the records carrying it.
+fn parse(path: &Path, bytes: &[u8], resume: Option<&Resume>) -> SessionSlice {
+    let (lines, consumed) = complete_lines(bytes, resume.map(|r| r.offset).unwrap_or(0));
+    let header = resume.map(|r| r.header.clone()).unwrap_or_default();
 
-            if repo_root.is_none() {
-                repo_root = probe_str(&v, payload, &["cwd"]).map(str::to_string);
-            }
-            if commit.is_none() {
-                // Accept a real SHA only (≥7 hex), never a branch name.
-                commit = payload
-                    .get("git")
-                    .and_then(|g| g.get("commit"))
-                    .and_then(|c| c.as_str())
-                    .or_else(|| probe_str(&v, payload, &["commit", "git_commit"]))
-                    .filter(|s| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .map(str::to_string);
-            }
-            if connector_version.is_none() {
-                connector_version =
-                    probe_str(&v, payload, &["cli_version", "version"]).map(str::to_string);
-            }
+    // `rollout-<ISO>-<UUID>` → keep the trailing canonical UUID (its own hyphens mean a
+    // naive `rsplit_once('-')` would keep only the last group). Validate the 36-char
+    // `8-4-4-4-12` shape; else fall back to the last hyphen-group, else the whole stem.
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown");
+    let parsed_id = stem
+        .get(stem.len().saturating_sub(36)..)
+        .filter(|u| {
+            u.len() == 36
+                && u.bytes().enumerate().all(|(i, b)| match i {
+                    8 | 13 | 18 | 23 => b == b'-',
+                    _ => b.is_ascii_hexdigit(),
+                })
+        })
+        .or_else(|| stem.rsplit_once('-').map(|(_, suffix)| suffix).filter(|u| u.len() >= 8))
+        .unwrap_or(stem)
+        .to_string();
+    let native_session_id = if header.native_session_id.is_empty() {
+        parsed_id
+    } else {
+        header.native_session_id.clone()
+    };
 
-            let ts_ms = probe_str(&v, payload, &["timestamp"]).and_then(parse_iso_ms);
-            if started_at_ms.is_none() {
-                started_at_ms = ts_ms;
-            }
+    let mut turns: Vec<Turn> = Vec::new();
+    let mut next_index = resume.map(|r| r.next_index).unwrap_or(0);
+    let mut repo_root = header.repo_root.clone();
+    let mut commit = header.commit.clone();
+    let mut connector_version = header.connector_version.clone();
+    let mut started_at_ms = header.started_at_ms;
 
-            // The record's logical type can sit on the envelope or the payload.
-            let typ = payload
-                .get("type")
-                .or_else(|| v.get("type"))
-                .and_then(|t| t.as_str())
-                .unwrap_or("");
+    for line in lines {
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue; // non-UTF-8 line: lenient, same as a torn one
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue; // lenient: skip a torn/corrupt line, never fatal
+        };
+        // Era drift: some records nest the meat under `payload`, some are flat. Probe both.
+        let null = serde_json::Value::Null;
+        let payload = v.get("payload").unwrap_or(&v);
 
-            let mut text_buf = String::new();
-            let mut touched = Vec::new();
-            let kind = match typ {
-                "message" => {
-                    let role = payload.get("role").and_then(|r| r.as_str()).unwrap_or("");
-                    extract_content(payload.get("content").unwrap_or(&null), &mut text_buf);
-                    match role {
-                        "user" => MessageKind::User,
-                        "assistant" => MessageKind::Assistant,
-                        "system" => MessageKind::System,
-                        _ => MessageKind::Unknown,
-                    }
-                }
-                "function_call" => {
-                    // The agent took an action; record it as an assistant turn so the files it
-                    // touched draw `Touches` edges. `arguments` is a JSON *string*.
-                    if let Some(name) = payload.get("name").and_then(|n| n.as_str()) {
-                        text_buf.push_str("[tool] ");
-                        text_buf.push_str(name);
-                    }
-                    if let Some(args) = payload.get("arguments").and_then(|a| a.as_str()) {
-                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(args) {
-                            collect_paths(&parsed, &mut touched);
-                        }
-                    }
-                    MessageKind::Assistant
-                }
-                // The tool result carries no memory value; keep it as an Unknown atom.
-                "function_call_output" => MessageKind::Unknown,
-                _ => MessageKind::Unknown,
-            };
-
-            let text_buf = redact::redact(&text_buf);
-            turns.push(Turn {
-                index: turns.len(),
-                kind,
-                text: text_buf,
-                ts_ms,
-                touched_files: touched,
-                raw: v,
-            });
+        if repo_root.is_none() {
+            repo_root = probe_str(&v, payload, &["cwd"]).map(str::to_string);
+        }
+        if commit.is_none() {
+            // Accept a real SHA only (≥7 hex), never a branch name.
+            commit = payload
+                .get("git")
+                .and_then(|g| g.get("commit"))
+                .and_then(|c| c.as_str())
+                .or_else(|| probe_str(&v, payload, &["commit", "git_commit"]))
+                .filter(|s| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(str::to_string);
+        }
+        if connector_version.is_none() {
+            connector_version =
+                probe_str(&v, payload, &["cli_version", "version"]).map(str::to_string);
         }
 
-        Ok(CanonicalSession {
+        let ts_ms = probe_str(&v, payload, &["timestamp"]).and_then(parse_iso_ms);
+        if started_at_ms.is_none() {
+            started_at_ms = ts_ms;
+        }
+
+        // The record's logical type can sit on the envelope or the payload.
+        let typ = payload
+            .get("type")
+            .or_else(|| v.get("type"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("");
+
+        let mut text_buf = String::new();
+        let mut touched = Vec::new();
+        let kind = match typ {
+            "message" => {
+                let role = payload.get("role").and_then(|r| r.as_str()).unwrap_or("");
+                extract_content(payload.get("content").unwrap_or(&null), &mut text_buf);
+                match role {
+                    "user" => MessageKind::User,
+                    "assistant" => MessageKind::Assistant,
+                    "system" => MessageKind::System,
+                    _ => MessageKind::Unknown,
+                }
+            }
+            "function_call" => {
+                // The agent took an action; record it as an assistant turn so the files it
+                // touched draw `Touches` edges. `arguments` is a JSON *string*.
+                if let Some(name) = payload.get("name").and_then(|n| n.as_str()) {
+                    text_buf.push_str("[tool] ");
+                    text_buf.push_str(name);
+                }
+                if let Some(args) = payload.get("arguments").and_then(|a| a.as_str()) {
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(args) {
+                        collect_paths(&parsed, &mut touched);
+                    }
+                }
+                MessageKind::Assistant
+            }
+            // The tool result carries no memory value; keep it as an Unknown atom.
+            "function_call_output" => MessageKind::Unknown,
+            _ => MessageKind::Unknown,
+        };
+
+        let text_buf = redact::redact(&text_buf);
+        turns.push(Turn {
+            // Absolute, continuing the cursor's counter — see the Claude Code connector.
+            index: next_index,
+            kind,
+            text: text_buf,
+            ts_ms,
+            touched_files: touched,
+            raw: v,
+        });
+        next_index += 1;
+    }
+
+    SessionSlice {
+        session: CanonicalSession {
             native_session_id,
             agent: AgentKind::Codex,
             repo_root,
@@ -184,7 +220,10 @@ impl SessionSource for Codex {
             source_path: Some(path.display().to_string()),
             connector_version,
             turns,
-        })
+        },
+        consumed,
+        next_index,
+        incremental: resume.is_some(),
     }
 }
 

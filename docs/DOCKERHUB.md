@@ -6,8 +6,45 @@ loregraph reads on-disk agent transcripts (Claude Code JSONL, Codex CLI rollouts
 
 - **Image:** `mancube/loregraph` — static musl binary on **distroless/static**, runs as **nonroot** (uid `65532`), no shell, no package manager.
 - **Arch:** `linux/amd64`, `linux/arm64` · **Binary inside:** `/usr/local/bin/lore` (entrypoint) · **Exposes:** `7700` (the `serve` canvas/API)
-- **Build:** the **default** feature set — pure Rust, zero Python/C/ML/network. The embedded canvas SPA is baked in (no Node). The opt-in `mcp` / `neural` / `byo-llm` / `index-hnsw` features are **source-only** (build from source if you want them).
+- **Build:** the **default** feature set **plus `mcp`** — still pure Rust, zero Python/C/ML/network, still a fully-static musl binary on distroless. The embedded canvas SPA is baked in (no Node). `neural` / `byo-llm` / `index-hnsw` remain **source-only** (build from source if you want them).
 - **Source / full docs:** [github.com/lucheeseng827/loregraph](https://github.com/lucheeseng827/loregraph) · Apache-2.0
+
+## Where it fits
+
+`loregraph` is the **memory tier** beside your coding agent: it reads the chat
+transcripts the agent already writes, fuses them with the repo + git history into
+a provenance-anchored graph, and hands back citable answers the agent feeds into
+its next prompt. It owns the transcript → graph → recall hop and nothing else —
+no model calls, no daemon in the loop, no network.
+
+```
+   SOURCES               LOREGRAPH            THE GRAPH          RECALL / OUTPUT
+   (on disk, read-only)  (this image)         (redb store)       (feeds next turn)
+
+ ┌──────────────┐
+ │ Agent        │  Claude Code / Codex ─┐
+ │ transcripts  │  JSONL                │
+ └──────────────┘                       │     ┌─────────────┐    ┌───────────────┐
+ ┌──────────────┐                       │     │ Decision /  │    │ ask → answer  │
+ │ Repo         │  git spans + commits ─┼──▶  │ Implement.  │──▶ │  + session_id │
+ │ (worktree)   │                       │     │ nodes+edges │    │  + commit+file│
+ └──────────────┘      ┌─────────────┐  │     │ +provenance │    └───────────────┘
+ ┌──────────────┐  ──▶ │  loregraph  │ ◀┘     │ + HNSW vec  │    ┌───────────────┐
+ │ git commits  │      │ index·recall│        │ (redb+WAL)  │──▶ │ serve → canvas│
+ └──────────────┘      └──────┬──────┘        └─────────────┘    │  + JSON API   │
+                              │                                  └───────────────┘
+                              └─▶ secrets redacted on ingest · zero network calls
+```
+
+- **Upstream** — the transcripts your agents already write (Claude Code / Codex
+  JSONL) plus the repo and its git history. loregraph reads them **read-only**;
+  it does not call the model or reach the network.
+- **loregraph** — `index` fuses turns + code + commits into a graph of
+  `Decision`/`Implementation` nodes, each anchored to a `session_id` **and** the
+  contemporaneous `commit`; `recall` queries it (graph + HNSW vectors).
+- **Downstream** — `ask` returns a citable answer (decision + session + file +
+  commit) the agent feeds into its next prompt instead of re-asking the model;
+  `serve` exposes the same graph as a pan/zoom canvas + JSON API on `7700`.
 
 ## Tags
 

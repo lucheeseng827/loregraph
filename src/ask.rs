@@ -8,6 +8,7 @@
 
 use serde::Serialize;
 
+use crate::intent::RetrievalPlan;
 use crate::model::{NodeId, NodeKind, Provenance};
 use crate::store::Store;
 
@@ -66,6 +67,14 @@ pub struct RecallResult {
     /// True when no vector index was available and we fell back to a lexical scan.
     pub degraded: bool,
     pub results: Vec<Evidence>,
+    /// The [`crate::intent::Intent`] this query was routed to, when intent routing ran. Absent
+    /// on the baseline path, so the default build's wire JSON is unchanged byte for byte.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    /// Which tier classified it (`heuristic` / `onboard` / `systemone` / `explicit`). Absent on
+    /// the baseline path. Present, it explains a ranking that looks surprising.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routed_by: Option<String>,
 }
 
 /// Truncate `body` to at most `n` chars, appending an ellipsis when clipped.
@@ -109,8 +118,30 @@ fn evidence(store: &Store, id: NodeId, score: f32, why: &'static str) -> Option<
 /// storage engine did we choose" lands on the user's question turn, then expands through its
 /// session to the assistant's decision. Falls back to a lexical scan when no vector index
 /// is present (so the default build always answers, just `degraded`).
+///
+/// Runs the **baseline plan** — the fixed pipeline, unchanged. To rank for a classified intent,
+/// go through [`recall_with_plan`].
 pub fn recall(store: &Store, query: &str, k: usize) -> RecallResult {
+    recall_with_plan(store, query, k, &RetrievalPlan::baseline())
+}
+
+/// [`recall`], but scored with an explicit [`RetrievalPlan`].
+///
+/// The plan supplies the fusion weights, the candidate-pool size, how many seeds get expanded,
+/// and a per-kind bias applied **on top of** [`kind_weight`] — so a plan re-orders what the
+/// baseline would have found and never conjures a candidate the baseline scored at zero.
+/// [`RetrievalPlan::baseline`] reproduces the pre-routing behaviour exactly.
+pub fn recall_with_plan(
+    store: &Store,
+    query: &str,
+    k: usize,
+    plan: &RetrievalPlan,
+) -> RecallResult {
     use std::collections::HashMap;
+
+    let w = plan.weights;
+    // The per-kind prior and the plan's bias, folded once.
+    let kw = |kind: NodeKind| kind_weight(kind) * plan.kind_bias(kind);
 
     // Pre-compute query tokens once; reused by both the exact-match lexical step
     // inside the indexed path and by the lexical-only fallback below.
@@ -142,7 +173,7 @@ pub fn recall(store: &Store, query: &str, k: usize) -> RecallResult {
         // the `is_semantic_memory` filter drops, so value nodes can sit deep in the cosine
         // ranking. BruteForce scans every vector regardless, so a larger pool is ~free.
         // saturating_mul guards against overflow on a large k.
-        let semantic_pool = k.saturating_mul(40).max(256);
+        let semantic_pool = plan.pool(k);
         for (id, sem) in store.index.search(&qv, semantic_pool) {
             if sem <= 0.01 {
                 continue;
@@ -154,20 +185,32 @@ pub fn recall(store: &Store, query: &str, k: usize) -> RecallResult {
                 continue;
             }
             let rec = recency_boost(now, n.last_updated_ms);
-            let s = (0.7 * sem + 0.15 * rec) * kind_weight(n.kind) + centrality_prior(store, id);
+            let s = (w.semantic * sem + w.recency * rec) * kw(n.kind)
+                + centrality_prior(store, id, w.centrality);
             bump(&mut scored, id, s, "semantic");
         }
 
         // 2) graph proximity — expand the strongest seeds one hop
+        //
+        // Tie-broken by id, not left to `Vec::sort_by`'s stability over `scored`'s own order:
+        // `scored` is a `HashMap`, so its iteration order (and so the pre-sort order two equal
+        // scores land in) is reseeded per call — `recall` and `recall_with_plan(baseline)` build
+        // two independent maps for the same data and could otherwise pick a *different* seed to
+        // expand on a tie, changing which neighbors even enter `scored`, not just their order.
         let mut seeds: Vec<(NodeId, f32)> = scored.iter().map(|(id, (s, _))| (*id, *s)).collect();
-        seeds.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        for (sid, sscore) in seeds.into_iter().take(3) {
+        seeds.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
+        for (sid, sscore) in seeds.into_iter().take(plan.expand_seeds) {
             for nb in store.graph.neighbors(sid, 1).0 {
                 if nb.id == sid {
                     continue;
                 }
                 let rec = recency_boost(now, nb.last_updated_ms);
-                let s = (0.35 * sscore + 0.15 * rec) * kind_weight(nb.kind) + centrality_prior(store, nb.id);
+                let s = (w.graph_seed * sscore + w.graph_recency * rec) * kw(nb.kind)
+                    + centrality_prior(store, nb.id, w.centrality);
                 bump(&mut scored, nb.id, s, "graph");
             }
         }
@@ -176,43 +219,58 @@ pub fn recall(store: &Store, query: &str, k: usize) -> RecallResult {
         // `scored` here — not relegated to the fallback — so a direct query for
         // `create_invoice` can surface alongside semantic memories rather than being
         // swallowed by the early return below.
-        for n in store.graph.nodes.values() {
+        //
+        // Served by the graph's inverted label index: a range lookup per query term, against
+        // the previous full scan that lowercased all ~24.7k labels into a fresh `String` each,
+        // per query. Only the matched ids are visited, so the pass now costs what it returns.
+        let mut lexical: Vec<NodeId> = if plan.code_atoms {
+            tokens_lc.iter().flat_map(|t| store.graph.labels.matching(t)).collect()
+        } else {
+            Vec::new()
+        };
+        lexical.sort_unstable();
+        lexical.dedup(); // one node can carry several query terms
+        for id in lexical {
+            let Some(n) = store.graph.get(id) else { continue };
             if is_semantic_memory(n.kind) {
                 continue; // already covered by semantic seed pass
             }
-            let label_lc = n.label.to_lowercase();
-            if tokens_lc.iter().any(|t| label_lc.contains(t.as_str())) {
-                let rec = recency_boost(now, n.last_updated_ms);
-                let s = (0.6 + 0.1 * rec) * kind_weight(n.kind) + centrality_prior(store, n.id);
-                bump(&mut scored, n.id, s, "lexical");
-            }
+            let rec = recency_boost(now, n.last_updated_ms);
+            let s = (w.lexical_base + w.lexical_recency * rec) * kw(n.kind)
+                + centrality_prior(store, n.id, w.centrality);
+            bump(&mut scored, n.id, s, "lexical");
         }
 
         if !scored.is_empty() {
-            return finalize(store, scored, k, query, false);
+            return finalize(store, scored, k, query, false, plan);
         }
     }
 
     // Lexical fallback (no usable vector index / no hits from the indexed path): BM25 over
     // node text — IDF-weighted + length-normalized, so rare query terms matter and a long
     // node body doesn't win on sheer length (R3, PLAN.md §5.3).
-    let scored = bm25_scored(store, &tokens_lc);
-    finalize(store, scored, k, query, !have_index)
+    let scored = bm25_scored(store, &tokens_lc, plan);
+    finalize(store, scored, k, query, !have_index, plan)
 }
-
-/// Weight of the degree-centrality prior (R4). `ln(1+degree)` keeps it a nudge, never enough
-/// to override a strong direct match.
-const CENTRALITY_WEIGHT: f32 = 0.03;
 
 /// Centrality prior — applied ONLY to value nodes (`Decision`/`Implementation`). For those,
 /// a high degree means the decision shaped many files / was reached across many sessions: a
 /// real importance signal. For structural nodes (a `Session` with hundreds of turns, a `Repo`
 /// with thousands of files) degree is just fanout, and boosting it floods recall with hubs —
 /// so they get no prior.
-fn centrality_prior(store: &Store, id: NodeId) -> f32 {
+///
+/// `weight` comes from the plan — `ln(1+degree)` keeps it a nudge, never enough to override a
+/// strong direct match. The shipped default (0.03) lives in
+/// [`crate::intent::FusionWeights::BASELINE`], the single source of truth for every scoring
+/// coefficient; a plan may raise it (a decision query wants hubs) or zero it (a timeline query
+/// must not mistake a hub for something recent).
+fn centrality_prior(store: &Store, id: NodeId, weight: f32) -> f32 {
+    if weight == 0.0 {
+        return 0.0;
+    }
     match store.graph.get(id).map(|n| n.kind) {
         Some(NodeKind::Decision | NodeKind::Implementation) => {
-            (store.graph.degree(id) as f32).ln_1p() * CENTRALITY_WEIGHT
+            (store.graph.degree(id) as f32).ln_1p() * weight
         }
         _ => 0.0,
     }
@@ -228,6 +286,7 @@ fn finalize(
     k: usize,
     query: &str,
     degraded: bool,
+    plan: &RetrievalPlan,
 ) -> RecallResult {
     use std::collections::HashMap;
     let mut fresh: HashMap<NodeId, (f32, &'static str)> = HashMap::with_capacity(scored.len());
@@ -245,13 +304,34 @@ fn finalize(
             })
             .or_insert((s, why2));
     }
-    let mut results: Vec<Evidence> = fresh
+    // Sorted (and tie-broken by id) before building `Evidence`, not after: `fresh` is a
+    // `HashMap`, so `.into_iter()`'s order is reseeded per call and a plain `sort_by` on score
+    // alone is stable over THAT order — two calls scoring the same data identically (`recall`
+    // vs. `recall_with_plan(baseline)`, each with its own map) could then disagree on which of
+    // two equally-scored nodes comes first. Breaking the tie by id makes the order a pure
+    // function of the scores, not of which process/call happened to hash them which way — and
+    // sorting before `evidence()` means a large `fresh` only pays for `k` store lookups.
+    let mut ranked: Vec<(NodeId, f32, &'static str)> = fresh
         .into_iter()
-        .filter_map(|(id, (s, why))| evidence(store, id, s, why))
+        .map(|(id, (s, why))| (id, s, why))
         .collect();
-    results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-    results.truncate(k);
-    RecallResult { query: query.to_string(), degraded, results }
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
+    ranked.truncate(k);
+    let results: Vec<Evidence> = ranked
+        .into_iter()
+        .filter_map(|(id, s, why)| evidence(store, id, s, why))
+        .collect();
+    // The baseline plan leaves both stamps absent, so its serialized shape is unchanged.
+    let (intent, routed_by) = if plan.routed_by == "baseline" {
+        (None, None)
+    } else {
+        (Some(plan.intent.as_str().to_string()), Some(plan.routed_by.to_string()))
+    };
+    RecallResult { query: query.to_string(), degraded, results, intent, routed_by }
 }
 
 /// Lowercased alphanumeric tokens, length > 1 — the same rule the embedder uses, so lexical
@@ -269,6 +349,7 @@ fn lex_tokens(text: &str) -> Vec<String> {
 fn bm25_scored(
     store: &Store,
     query_tokens: &[String],
+    plan: &RetrievalPlan,
 ) -> std::collections::HashMap<NodeId, (f32, &'static str)> {
     use std::collections::HashMap;
     const K1: f32 = 1.2;
@@ -328,7 +409,8 @@ fn bm25_scored(
             let denom = tf + K1 * (1.0 - B + B * d.dl as f32 / avgdl);
             score += idf * (tf * (K1 + 1.0)) / denom;
         }
-        let score = score * kind_weight(d.kind) + centrality_prior(store, d.id);
+        let score = score * kind_weight(d.kind) * plan.kind_bias(d.kind)
+            + centrality_prior(store, d.id, plan.weights.centrality);
         if score > 0.0 {
             out.insert(d.id, (score, "lexical"));
         }
@@ -389,7 +471,7 @@ mod tests {
             .unwrap();
         // "kubernetes" appears in exactly one turn → BM25 must score that doc and not the
         // filler turn (which shares none of the query terms).
-        let scored = bm25_scored(&store, &["kubernetes".to_string()]);
+        let scored = bm25_scored(&store, &["kubernetes".to_string()], &RetrievalPlan::baseline());
         assert!(!scored.is_empty(), "the kubernetes turn is scored");
         let top = scored
             .iter()
@@ -434,6 +516,27 @@ mod tests {
         assert!(!ids.contains(&sled), "the superseded decision is filtered out");
     }
 
+    /// The exact-lexical pass (now served by the inverted label index) must still surface a
+    /// code atom by name, on the *indexed* path, alongside the semantic hits.
+    #[test]
+    fn lexical_pass_surfaces_a_code_atom_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let mut s = sess("s1", &[(MessageKind::Assistant, "wire up the checkout flow")]);
+        s.turns[0].touched_files = vec!["src/payment_gateway.rs".into()];
+        store.ingest_session(&s).unwrap();
+        assert!(!store.index.is_empty(), "the turn is embedded → the indexed path, not the fallback");
+
+        let res = recall(&store, "payment_gateway", 10);
+        let file = res
+            .results
+            .iter()
+            .find(|e| e.label == "payment_gateway.rs")
+            .expect("the File node surfaces for a direct name query");
+        assert_eq!(file.why, "lexical");
+        assert!(!res.degraded);
+    }
+
     #[test]
     fn recall_result_serializes_for_the_json_flag() {
         // Locks the `lore ask --json` wire shape: top-level {query, degraded, results[]} and
@@ -450,6 +553,8 @@ mod tests {
                 why: "semantic",
                 provenance: None,
             }],
+            intent: None,
+            routed_by: None,
         };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["query"], "storage");
@@ -462,6 +567,63 @@ mod tests {
         assert_eq!(v["results"][0]["why"], "semantic");
         assert!(v["results"][0].get("snippet").is_some());
         assert!(v["results"][0].get("provenance").is_some()); // null, but present
+        // The 0.2.0 routing stamps are ABSENT on the baseline path, so an existing consumer
+        // sees the same three top-level keys it always did.
+        assert!(v.get("intent").is_none(), "baseline recall adds no intent key");
+        assert!(v.get("routed_by").is_none());
+        assert_eq!(v.as_object().unwrap().len(), 3, "exactly {{query, degraded, results}}");
+    }
+
+    #[test]
+    fn a_routed_recall_stamps_the_intent_and_the_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store
+            .ingest_session(&sess(
+                "s1",
+                &[
+                    (MessageKind::User, "which storage engine should we use"),
+                    (MessageKind::Assistant, "we decided to use redb for the durable store"),
+                ],
+            ))
+            .unwrap();
+
+        let plan = RetrievalPlan::for_intent(crate::intent::Intent::Decision);
+        let res = recall_with_plan(&store, "storage engine", 5, &plan);
+        assert_eq!(res.intent.as_deref(), Some("decision"));
+        assert_eq!(res.routed_by.as_deref(), Some("explicit"));
+        let v = serde_json::to_value(&res).unwrap();
+        assert_eq!(v["intent"], "decision", "present once routing ran");
+    }
+
+    #[test]
+    fn the_baseline_plan_reproduces_recall_exactly() {
+        // The contract that makes 0.2.0 safe: routing is additive. Scoring through
+        // `RetrievalPlan::baseline()` must be indistinguishable from the fixed pipeline.
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store
+            .ingest_session(&sess(
+                "s1",
+                &[
+                    (MessageKind::User, "how do we expose the gateway"),
+                    (MessageKind::Assistant, "we configured kubernetes ingress for the gateway"),
+                    (MessageKind::Assistant, "we decided to use redb for the durable store"),
+                ],
+            ))
+            .unwrap();
+
+        for q in ["storage engine", "kubernetes ingress", "gateway", "nothing matches this"] {
+            let a = recall(&store, q, 5);
+            let b = recall_with_plan(&store, q, 5, &RetrievalPlan::baseline());
+            assert_eq!(a.degraded, b.degraded, "{q}");
+            assert_eq!(a.results.len(), b.results.len(), "{q}");
+            for (x, y) in a.results.iter().zip(b.results.iter()) {
+                assert_eq!(x.id, y.id, "ranking changed for {q:?}");
+                assert_eq!(x.score, y.score, "score changed for {q:?}");
+                assert_eq!(x.why, y.why);
+            }
+        }
     }
 
     #[test]

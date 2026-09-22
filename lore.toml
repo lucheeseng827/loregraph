@@ -1,7 +1,8 @@
 # loregraph sample config (PoC).
 #
-# Flag > env (LORE_*) > this file > default. Copy to `.lore/lore.toml` or pass `--config`.
-# The PoC reads most of this from CLI flags; the keys below document the MVP config surface.
+# NOT read by the binary yet — the PoC is configured by CLI flags + LORE_* env only (see
+# docs/CONFIG.md). The keys below document the PLANNED MVP config surface; when the file
+# lands, precedence will be: flag > env (LORE_*) > this file > default.
 
 # Where the durable graph lives: a redb database + write-ahead log (crash-safe commit
 # protocol; see ARCHITECTURE.md).
@@ -72,3 +73,81 @@ backend = "deterministic"
 [mcp]
 # The agent-facing memory server (feature `mcp`). stdio locally; a streamable-HTTP transport is planned.
 transport = "stdio"
+
+[transfer]
+# Graph transfer is a FILE, not a service: `lore export` writes one portable bundle and
+# `lore import` merges it (PLAN.md §5.5). There is nothing to configure here today — both are
+# driven entirely by flags — and these keys document the surface a config file would expose.
+#
+#   lore export --out team.lorebundle --source "alice@acme"
+#   lore import team.lorebundle --dry-run        # inspect before trusting
+#   lore import team.lorebundle
+#
+# scope = "all"          # "all" (the working graph) | "authored" (only the un-rebuildable part:
+#                        # manual notes, intent labels, the trained head)
+# with_vectors = false   # carry raw embedding values — only importable under the SAME embedder.
+#                        # Off by default: a bundle records which nodes had a vector and the
+#                        # importer recomputes them with its own embedder, so it stays portable.
+#
+# Merging is an upsert: node identity is content-addressed, so importing twice changes nothing
+# and two graphs join by union. Two contradictory decisions produce two nodes, settled by the
+# `Supersedes` machinery — nothing here guesses.
+
+[intent]
+# Intent routing (PLAN.md §5.4): classify a recall query and rank for the question shape it is,
+# instead of running one fixed pipeline for every query. OFF by default — routing changes
+# ranking, and that change ships on a published recall@k rather than on plausibility.
+#
+# The PoC reads this from the environment:
+#   LORE_INTENT_ROUTING=1 lore ask "the storage engine"
+# With routing off, no classifier runs, no key is read and no extra vector is embedded.
+routing = false
+
+# Minimum confidence for a judgment to be used; below it the tier is skipped and the next one
+# down answers. Tier order is: System-1 provider -> onboard head -> cue heuristic. The heuristic
+# never fails, so classification cannot fail; its worst answer (`exploratory`) runs the baseline.
+# Env: LORE_SYSTEMONE_THRESHOLD
+threshold = 0.6
+
+# The onboard head — a logistic-regression classifier over this store's own query embeddings,
+# trained on YOUR labelled queries so it learns how you phrase things. Pure Rust, no new
+# dependency, air-gapped. State lives beside the graph, never inside it:
+#   <data_dir>/intent/labels.jsonl   append-only labels (newest per query wins)
+#   <data_dir>/intent/head.json      the fitted head
+# Build it with:  lore intent label "<query>" <intent>   then   lore intent train
+# A head is pinned to the embedder that trained it and refuses to predict against another, so
+# changing [embed].backend means re-running `lore intent train`.
+
+[systemone]
+# A System-1 judgment server: typed questions (yes/no, one-of-N, ordered levels) answered with
+# calibrated probabilities in ~70-500ms, rather than generated text. Used for intent routing
+# today; evidence re-ranking and a decision-extraction gate are planned (PLAN.md §5.4 J5/J6).
+#
+# Requires a binary built with `--features systemone`. Without the feature this section does
+# nothing: no environment variable can make the default build talk to the network.
+#
+# ONE PROTOCOL, MANY SERVERS. The same client reaches the hosted service and the self-hostable
+# servers that implement the same `POST /v1/systemone` endpoint. Presets (endpoint + model id):
+#
+#   provider   endpoint                                  key        model
+#   jev        https://api.typesafe.ai/v1/systemone       required   jev-latest
+#   openjev    http://127.0.0.1:8080/v1/systemone         optional   openjev-latest
+#   von        http://127.0.0.1:8000/v1/systemone         none       von-1.0.0
+#   <other>    set LORE_SYSTEMONE_ENDPOINT                as needed  set LORE_SYSTEMONE_MODEL
+#
+# A server with no preset is not second-class: the request it receives is byte-identical. Only
+# the hosted service is refused without a key.
+#
+#   # a local server, by name — endpoint and model come from the preset
+#   LORE_SYSTEMONE_PROVIDER=von        lore intent status --probe
+#   # any other wire-compatible server (a bare base URL is fine; /v1/systemone is appended)
+#   LORE_SYSTEMONE_ENDPOINT=http://10.0.0.7:9000  LORE_SYSTEMONE_MODEL=some-model-1.0
+#   # the hosted service
+#   LORE_SYSTEMONE_API_KEY=...         (or TYPESAFE_API_KEY)
+#   LORE_SYSTEMONE_TIMEOUT_MS=2000
+#
+# Activation: any one of provider / endpoint / key turns it on; none of them leaves it off. A
+# loopback or private-network endpoint bypasses HTTP(S)_PROXY, since `localhost` is not
+# implicitly proxy-exempt. `lore intent status --probe` makes one real request to prove the
+# server is reachable and speaking the protocol.
+# provider = "von"

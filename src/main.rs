@@ -14,6 +14,58 @@ use clap::{Parser, Subcommand};
 use lore::ingest::{self, SessionSource};
 use lore::store::Store;
 
+/// `lore intent <...>` — the routing surface (PLAN.md §5.4 J2/J3).
+#[derive(Subcommand)]
+enum IntentCmd {
+    /// Show which tiers are live, and what the onboard head was trained on.
+    Status {
+        #[arg(long, default_value = ".lore")]
+        data_dir: PathBuf,
+        /// Make one real request to the configured System-1 server to prove it is reachable and
+        /// speaking the protocol. The only check a unit test cannot do for you — and the first
+        /// thing to run after pointing at a self-hosted server. Needs `--features systemone`.
+        #[arg(long)]
+        probe: bool,
+    },
+    /// Classify a query and print the plan it implies — every tier's answer, so a surprising
+    /// ranking can be traced to the classifier that caused it.
+    Classify {
+        /// The query to classify.
+        query: String,
+        #[arg(long, default_value = ".lore")]
+        data_dir: PathBuf,
+        /// Emit JSON instead of the human listing.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record `query -> intent` as a training label (append-only; a repeat corrects the
+    /// earlier one).
+    Label {
+        /// The query, as you would actually type it.
+        query: String,
+        /// One of: decision, implementation, provenance, timeline, continuity, code_lookup,
+        /// exploratory.
+        intent: String,
+        #[arg(long, default_value = ".lore")]
+        data_dir: PathBuf,
+    },
+    /// Fit the onboard head to the labels recorded so far and write it to
+    /// `<data_dir>/intent/head.json`.
+    Train {
+        #[arg(long, default_value = ".lore")]
+        data_dir: PathBuf,
+        /// Training passes over the label set.
+        #[arg(long, default_value_t = lore::intent::TrainConfig::default().epochs)]
+        epochs: usize,
+        /// Learning rate.
+        #[arg(long, default_value_t = lore::intent::TrainConfig::default().lr)]
+        lr: f32,
+        /// Fit and report the training accuracy without writing the head.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
 #[derive(Parser)]
 #[command(
     name = "lore",
@@ -33,23 +85,53 @@ enum Cmd {
         /// source's transcripts on the machine (e.g. ~/.claude/projects).
         #[arg(long)]
         sessions: Option<PathBuf>,
-        /// Repo to crunch (code graph + frameworks). Optional.
-        #[arg(long)]
-        repo: Option<PathBuf>,
-        /// Connector id (PoC: `claude_code`).
-        #[arg(long, default_value = "claude_code")]
-        source: String,
+        /// Repo to crunch (code graph + frameworks). Repeatable — pass `--repo` once per repo
+        /// to crunch several into one graph in a single run (File identity is repo-scoped, so
+        /// they never collide).
+        #[arg(long = "repo")]
+        repo: Vec<PathBuf>,
+        /// Connector id (`claude_code`, `codex`, `aider`), or `all` for every connector.
+        /// Repeatable — one run ingests them all into one graph with a single checkpoint.
+        #[arg(long = "source", default_value = "claude_code")]
+        source: Vec<String>,
         /// Where the graph snapshot is stored.
         #[arg(long, default_value = ".lore")]
         data_dir: PathBuf,
         /// Parse + report only; do not write the graph.
         #[arg(long)]
         dry_run: bool,
+        /// Ignore the read cursors and re-read every transcript, then rewrite the whole store.
+        /// The escape hatch for "I think the store drifted" — normally the incremental path
+        /// (skip unchanged files, tail the ones that grew) is what you want.
+        #[arg(long)]
+        full: bool,
     },
     /// Run the canvas + API (loopback by default).
     Serve {
         #[arg(long, default_value = "127.0.0.1:7700")]
         addr: String,
+        #[arg(long, default_value = ".lore")]
+        data_dir: PathBuf,
+    },
+    /// Print the continuity brief for a scope: decisions of record, notes, recent sessions and
+    /// the files in play — budgeted to a token count, and delta-aware via `--since`.
+    Context {
+        /// Repo to scope the brief to (a path, or the tail of one). Defaults to the repo the
+        /// working directory is in, else the store's only repo when it has exactly one.
+        #[arg(long)]
+        repo: Option<String>,
+        /// What you are about to work on — biases the brief toward it.
+        #[arg(long)]
+        focus: Option<String>,
+        /// A cursor from a previous brief: returns only what changed since then.
+        #[arg(long)]
+        since: Option<String>,
+        /// Token budget for the brief.
+        #[arg(long, default_value_t = lore::context::DEFAULT_BUDGET)]
+        budget: usize,
+        /// `md` (paste-ready — also the CLAUDE.md / AGENTS.md bridge) or `json` (for agents).
+        #[arg(long, default_value = "md")]
+        format: String,
         #[arg(long, default_value = ".lore")]
         data_dir: PathBuf,
     },
@@ -65,17 +147,115 @@ enum Cmd {
         /// human-readable listing.
         #[arg(long)]
         json: bool,
+        /// Rank for a specific intent instead of the baseline pipeline: `decision`,
+        /// `implementation`, `provenance`, `timeline`, `continuity`, `code_lookup`,
+        /// `exploratory`. Omit to let the router classify when `LORE_INTENT_ROUTING=1`, else
+        /// run the baseline. See `lore intent status`.
+        #[arg(long)]
+        intent: Option<String>,
+    },
+    /// Write the memory graph to one portable file, to hand to someone else or to another
+    /// machine of your own.
+    Export {
+        /// Where to write it. Omit (or `-`) for stdout, so it pipes.
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+        /// `all` (the working graph — the recipient gets memory that performs) or `authored`
+        /// (only what no re-index could rebuild: manual notes, intent labels, the trained head).
+        #[arg(long, default_value = "all")]
+        scope: String,
+        /// Carry the raw embedding values. Only useful if the recipient runs the *same* embedder
+        /// — e.g. another machine of your own. Much larger, and not portable across embedders;
+        /// by default the bundle records which nodes had a vector and the importer recomputes
+        /// them with its own embedder.
+        #[arg(long)]
+        with_vectors: bool,
+        /// Attribution recorded in the manifest, for whoever receives this ("alice@acme",
+        /// "platform team, 2026-Q3"). Never inferred.
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long, default_value = ".lore")]
+        data_dir: PathBuf,
+    },
+    /// Merge a bundle someone sent you into this graph.
+    ///
+    /// Merging is an upsert, not a reconciliation: node identity is content-addressed, so
+    /// importing twice changes nothing and two people's graphs join by union.
+    Import {
+        /// The bundle to read. Omit (or `-`) for stdin.
+        file: Option<PathBuf>,
+        /// Report what would change and write nothing. Works while an agent is using the graph.
+        #[arg(long)]
+        dry_run: bool,
+        /// Take only the graph — skip the sender's intent labels and trained head.
+        #[arg(long)]
+        graph_only: bool,
+        #[arg(long, default_value = ".lore")]
+        data_dir: PathBuf,
+    },
+    /// Inspect and train the intent router — how a recall query is classified, and the onboard
+    /// head that learns your phrasing.
+    Intent {
+        #[command(subcommand)]
+        cmd: IntentCmd,
     },
     /// Run the MCP memory server over stdio (build with `--features mcp`); without the
     /// feature, prints the tool contract.
     Mcp {
         #[arg(long, default_value = ".lore")]
         data_dir: PathBuf,
+        /// Open the store read-only (shared lock), so several agents can serve memory from one
+        /// graph at once. `memory.note` still works: notes go to the inbox and are folded in by
+        /// the next `lore index`.
+        #[arg(long)]
+        read_only: bool,
+    },
+    /// Keep the memory fresh: poll the transcripts + repos and ingest only what is new.
+    ///
+    /// The single-writer half of the swarm posture — agents run `lore mcp --read-only`
+    /// alongside, and their notes are drained from the inbox on every tick.
+    Watch {
+        #[arg(long)]
+        sessions: Option<PathBuf>,
+        #[arg(long = "repo")]
+        repo: Vec<PathBuf>,
+        #[arg(long = "source", default_value = "all")]
+        source: Vec<String>,
+        #[arg(long, default_value = ".lore")]
+        data_dir: PathBuf,
+        /// Seconds between polls. A tick over unchanged transcripts costs a hash per file.
+        #[arg(long, default_value_t = 15)]
+        interval: u64,
+        /// Stop after this many ticks (0 = run until interrupted). Mostly for testing.
+        #[arg(long, default_value_t = 0)]
+        ticks: u64,
+    },
+    /// Write the hooks that keep memory fresh without anyone remembering to: a Claude Code
+    /// `SessionEnd` hook and/or a git `post-commit` hook that run `lore index`.
+    InstallHooks {
+        /// Where the Claude Code hook is written: `local` (.claude/settings.local.json — the
+        /// gitignored one, the default), `project` (.claude/settings.json, shared with the
+        /// team) or `user` (~/.claude/settings.json, every project).
+        #[arg(long, default_value = "local")]
+        scope: String,
+        /// Also write `.git/hooks/post-commit` in this repo.
+        #[arg(long)]
+        git: bool,
+        /// Repo the hook should crunch (defaults to the working directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long, default_value = ".lore")]
+        data_dir: PathBuf,
+        /// Show what would be written, and where, without writing it.
+        #[arg(long)]
+        print: bool,
     },
     /// Show what each connector can discover on this machine.
     Doctor {
-        #[arg(long, default_value = "claude_code")]
-        source: String,
+        /// Interrogate one connector; omit to sweep every connector (the useful default for
+        /// "is this wired up?").
+        #[arg(long)]
+        source: Option<String>,
     },
     /// Print the version.
     Version,
@@ -89,11 +269,30 @@ fn main() -> anyhow::Result<()> {
             source,
             data_dir,
             dry_run,
-        } => cmd_index(sessions, repo, &source, &data_dir, dry_run),
+            full,
+        } => cmd_index(sessions, &repo, &source, &data_dir, dry_run, full),
         Cmd::Serve { addr, data_dir } => cmd_serve(&addr, &data_dir),
-        Cmd::Ask { query, data_dir, k, json } => cmd_ask(&query, &data_dir, k, json),
-        Cmd::Mcp { data_dir } => cmd_mcp(&data_dir),
-        Cmd::Doctor { source } => cmd_doctor(&source),
+        Cmd::Ask { query, data_dir, k, json, intent } => {
+            cmd_ask(&query, &data_dir, k, json, intent.as_deref())
+        }
+        Cmd::Intent { cmd } => cmd_intent(cmd),
+        Cmd::Export { out, scope, with_vectors, source, data_dir } => {
+            cmd_export(out.as_deref(), &scope, with_vectors, source, &data_dir)
+        }
+        Cmd::Import { file, dry_run, graph_only, data_dir } => {
+            cmd_import(file.as_deref(), dry_run, graph_only, &data_dir)
+        }
+        Cmd::Context { repo, focus, since, budget, format, data_dir } => {
+            cmd_context(&data_dir, repo, focus, since, budget, &format)
+        }
+        Cmd::Mcp { data_dir, read_only } => cmd_mcp(&data_dir, read_only),
+        Cmd::Watch { sessions, repo, source, data_dir, interval, ticks } => {
+            cmd_watch(sessions, &repo, &source, &data_dir, interval, ticks)
+        }
+        Cmd::InstallHooks { scope, git, repo, data_dir, print } => {
+            cmd_install_hooks(&scope, git, repo, &data_dir, print)
+        }
+        Cmd::Doctor { source } => cmd_doctor(source.as_deref()),
         Cmd::Version => {
             println!("lore {}", lore::version());
             Ok(())
@@ -125,87 +324,211 @@ fn resolve_sessions(
     }
 }
 
-/// Ingest transcripts and (optionally) a repo into the durable graph, then save.
+/// One repo to crunch, plus what's needed to anchor sessions to it.
+struct RepoCtx {
+    path: PathBuf,
+    /// Canonical path, used to match a session's `repo_root`.
+    canon: PathBuf,
+    /// The commit axis: the last N commits, for resolving what was HEAD when a chat happened.
+    timeline: Option<lore::git::History>,
+}
+
+/// The connector ids this build actually ships, for error messages that can't go stale.
+/// Derived from the registry rather than typed out, so wiring up a new connector (Cursor is
+/// the next one) updates every "known:" list for free instead of quietly making them wrong.
+fn known_ids() -> String {
+    ingest::registry().iter().map(|c| c.id()).collect::<Vec<_>>().join(", ")
+}
+
+/// Resolve `--source` values into connectors. `all` expands to the whole registry; explicit ids
+/// are de-duplicated so `--source claude_code --source claude_code` doesn't ingest twice.
+fn resolve_connectors(sources: &[String]) -> anyhow::Result<Vec<Box<dyn SessionSource>>> {
+    if sources.iter().any(|s| s.eq_ignore_ascii_case("all")) {
+        return Ok(ingest::registry());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for s in sources {
+        let c = ingest::by_id(s)
+            .with_context(|| format!("unknown source `{s}` (known: {} — or `all`)", known_ids()))?;
+        if seen.insert(c.id()) {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+/// `--sessions` names files in ONE connector's format, so it cannot be shared across several.
+///
+/// Split out of `cmd_index` so the rule is testable without a `Store` or a filesystem — the
+/// guard is the kind of thing a later refactor of `cmd_index` can drop without anything noticing.
+fn check_sessions_scope(has_sessions: bool, ids: &[&str]) -> anyhow::Result<()> {
+    if has_sessions && ids.len() > 1 {
+        anyhow::bail!(
+            "--sessions names files in ONE connector's format; pass a single --source (got {})",
+            ids.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// Stamp the session's contemporaneous commit from whichever indexed repo it belongs to.
+///
+/// A session is anchored only when its working dir is a repo root or a subdirectory in the
+/// *same* git tree (`same_git_tree` excludes nested repos / worktrees with their own `.git`) —
+/// stamping anything else would be false provenance, which is the one thing the provenance
+/// wedge cannot afford. With several `--repo`s the **most specific** match wins, so a session
+/// under `--repo /a/sub` is anchored to `/a/sub` rather than to an enclosing `--repo /a`.
+fn stamp_contemporaneous_commit(sess: &mut lore::model::CanonicalSession, repos: &[RepoCtx]) {
+    let Some(sr) = sess.repo_root.as_deref() else { return };
+    let Ok(cwd) = Path::new(sr).canonicalize() else { return };
+
+    let Some(rc) = most_specific_repo(&cwd, repos) else { return };
+    let Some(t) = &rc.timeline else { return };
+    let ts = sess
+        .started_at_ms
+        .or_else(|| sess.turns.iter().find_map(|tn| tn.ts_ms));
+    // Store full OIDs so sess.commit keys match Commit node IDs.
+    sess.commit = match ts {
+        Some(ts) => t.commit_at(ts).map(|c| c.oid.clone()),
+        None => t.head.clone(),
+    };
+}
+
+/// The indexed repo a session's working dir belongs to, or `None` if it belongs to none.
+///
+/// Longest canonical path wins, so `--repo /a --repo /a/sub` anchors a session under `/a/sub`
+/// to `/a/sub`. `same_git_tree` already excludes a nested repo that has its own `.git`, so this
+/// only disambiguates plain nested directories the user explicitly asked us to crunch.
+fn most_specific_repo<'a>(cwd: &Path, repos: &'a [RepoCtx]) -> Option<&'a RepoCtx> {
+    repos
+        .iter()
+        .filter(|rc| same_git_tree(cwd, &rc.canon))
+        .max_by_key(|rc| rc.canon.as_os_str().len())
+}
+
+/// Resolve `--repo` paths into their commit timelines, de-duplicated.
+///
+/// Shared by `index` and `watch` so the two cannot disagree about which repo a session is
+/// anchored to. `report` prints the per-repo line the CLI shows; the watcher stays quiet.
+fn repo_contexts(repos: &[PathBuf], report: bool) -> anyhow::Result<Vec<RepoCtx>> {
+    let mut out: Vec<RepoCtx> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for r in repos {
+        let canon = r
+            .canonicalize()
+            .with_context(|| format!("--repo path not found: {}", r.display()))?;
+        // The same repo named twice (`.` and its absolute path both resolve here) must not be
+        // mined and crunched twice — `--source` de-duplicates, so `--repo` should too.
+        if !seen.insert(canon.clone()) {
+            continue;
+        }
+        // Report a repo with no usable commit axis rather than going quiet. `timeline` is None
+        // for a non-repo, a bare repo, or one with no commits — the repo is still crunched, but
+        // every session under it stays unanchored, and commit provenance is the whole point.
+        let timeline = lore::git::timeline(r, 1000);
+        if report {
+            match timeline.as_ref().and_then(|t| t.head_short().map(|h| (t, h))) {
+                Some((t, head)) => println!(
+                    "repo {} at HEAD {head}: {} commit(s) for provenance anchoring",
+                    r.display(),
+                    t.commits.len()
+                ),
+                None => println!(
+                    "repo {}: no commit timeline — sessions under it stay unanchored",
+                    r.display()
+                ),
+            }
+        }
+        out.push(RepoCtx { path: r.clone(), canon, timeline });
+    }
+    Ok(out)
+}
+
+/// Ingest transcripts and (optionally) repos into the durable graph, then save.
+///
+/// Every connector and every repo is folded into **one** `Store` in **one** run, ending in a
+/// single checkpoint: a dev running Claude Code + Codex + aider across two repos refreshes with
+/// one command instead of six, each of which would otherwise pay its own full rehydrate + save.
 fn cmd_index(
     sessions: Option<PathBuf>,
-    repo: Option<PathBuf>,
-    source: &str,
+    repos: &[PathBuf],
+    sources: &[String],
     data_dir: &Path,
     dry_run: bool,
+    full: bool,
 ) -> anyhow::Result<()> {
     lore::init_tracing();
-    let connector = ingest::by_id(source)
-        .with_context(|| format!("unknown source `{source}` (PoC supports: claude_code)"))?;
+    let connectors = resolve_connectors(sources)?;
 
-    let files = resolve_sessions(connector.as_ref(), sessions)?;
-    println!("source {source}: {} transcript file(s)", files.len());
+    // An explicit --sessions path is parsed by whichever connector is asked to read it, so it
+    // only makes sense for one. Refuse rather than parse the same files three ways and litter
+    // the graph with Unknown turns.
+    check_sessions_scope(
+        sessions.is_some(),
+        &connectors.iter().map(|c| c.id()).collect::<Vec<_>>(),
+    )?;
 
-    // The commit axis of the provenance wedge: when indexing against a repo, anchor each
-    // session to the commit that was HEAD when the chat happened (cheap, diff-free walk).
-    let timeline = repo.as_deref().and_then(|r| lore::git::timeline(r, 1000));
-    // Canonical repo path used to match `sess.repo_root` — prevents stamping sessions from
-    // an unrelated repo with this timeline when multiple repos share a transcript dir.
-    let repo_canon: Option<std::path::PathBuf> =
-        repo.as_deref().and_then(|r| r.canonicalize().ok());
-    if let Some(t) = &timeline {
-        if let Some(head) = t.head_short() {
-            println!("repo at HEAD {head}: {} commit(s) for provenance anchoring", t.commits.len());
-        }
-    }
+    // The commit axis of the provenance wedge: anchor each session to the commit that was HEAD
+    // when the chat happened (cheap, diff-free walk), per repo.
+    let repo_ctxs = repo_contexts(repos, true)?;
 
     let mut store = Store::open(data_dir)?;
+    if full {
+        store.mark_all_dirty();
+    }
     let mut sessions_ok = 0usize;
     let mut turns_total = 0usize;
-    for f in &files {
-        match connector.read_session(f) {
-            Ok(mut sess) => {
-                // Stamp the contemporaneous commit only when the connector didn't already
-                // carry one (a native session_id+commit always wins).
+    let mut skipped = 0usize;
+    let mut tailed = 0usize;
+    for connector in &connectors {
+        let files = resolve_sessions(connector.as_ref(), sessions.clone())?;
+        println!("source {}: {} transcript file(s)", connector.id(), files.len());
+        for f in &files {
+            if dry_run {
+                // A dry run must not move any cursor, so it reads rather than feeds.
+                match connector.read_session(f) {
+                    Ok(sess) => {
+                        turns_total += sess.turns.len();
+                        sessions_ok += 1;
+                    }
+                    Err(e) => eprintln!("  ! skipped {}: {e}", f.display()),
+                }
+                continue;
+            }
+            // The incremental feed: unchanged transcripts are never parsed or embedded, and one
+            // that grew is read from where the last run stopped.
+            let outcome = store.feed(connector.as_ref(), f, full, |sess| {
+                // Stamp only when the connector didn't already carry a commit (a native
+                // session_id+commit always wins).
                 if sess.commit.is_none() {
-                    if let Some(t) = &timeline {
-                        // Only stamp when the session's working dir is the indexed repo OR a
-                        // subdirectory of it in the *same* git tree. Sessions with no repo_root,
-                        // or rooted outside this repo, are skipped — stamping them would be false
-                        // provenance. Nested repos (submodules / worktrees with their own .git)
-                        // are also excluded so they don't inherit the outer repo's commit.
-                        let repo_matches = (|| -> bool {
-                            let (Some(sr), Some(rc)) = (&sess.repo_root, &repo_canon) else {
-                                return false;
-                            };
-                            let Some(p) = std::path::Path::new(sr).canonicalize().ok() else {
-                                return false;
-                            };
-                            same_git_tree(&p, rc)
-                        })();
-                        if repo_matches {
-                            let ts = sess
-                                .started_at_ms
-                                .or_else(|| sess.turns.iter().find_map(|tn| tn.ts_ms));
-                            // Store full OIDs so sess.commit keys match Commit node IDs.
-                            sess.commit = match ts {
-                                Some(ts) => t.commit_at(ts).map(|c| c.oid.clone()),
-                                None => t.head.clone(),
-                            };
-                        }
+                    stamp_contemporaneous_commit(sess, &repo_ctxs);
+                }
+            });
+            match outcome {
+                Ok(lore::store::FeedOutcome::Skipped) => skipped += 1,
+                Ok(lore::store::FeedOutcome::Ingested { turns, incremental }) => {
+                    turns_total += turns;
+                    sessions_ok += 1;
+                    if incremental {
+                        tailed += 1;
                     }
                 }
-                turns_total += sess.turns.len();
-                if !dry_run {
-                    store.ingest_session(&sess)?;
-                }
-                sessions_ok += 1;
+                Err(e) => eprintln!("  ! skipped {}: {e}", f.display()),
             }
-            Err(e) => eprintln!("  ! skipped {}: {e}", f.display()),
         }
     }
-    println!("ingested {sessions_ok} session(s), {turns_total} turn(s)");
+    println!(
+        "ingested {sessions_ok} session(s), {turns_total} turn(s) \
+         ({tailed} tailed, {skipped} unchanged and skipped)"
+    );
 
-    if let Some(repo) = repo {
+    for rc in &repo_ctxs {
         if dry_run {
-            println!("(dry-run) would crunch repo {}", repo.display());
+            println!("(dry-run) would crunch repo {}", rc.path.display());
         } else {
-            store.ingest_repo(&repo)?;
-            println!("crunched repo {}", repo.display());
+            store.ingest_repo(&rc.path)?;
+            println!("crunched repo {}", rc.path.display());
         }
     }
 
@@ -217,6 +540,9 @@ fn cmd_index(
         if superseded > 0 {
             println!("supersedes: linked {superseded} superseded decision(s)");
         }
+        // Session lineage: chain each session to the one it follows in the same repo, so a
+        // resuming agent has a thread to pull rather than a pile of islands.
+        store.link_session_lineage()?;
         let index_backend = store.index.backend();
         store.save()?;
         println!(
@@ -231,10 +557,26 @@ fn cmd_index(
     Ok(())
 }
 
+/// Open a store for a command that only ever **reads** (`ask`, `context`, `serve`).
+///
+/// Read-only by default and by design: a reader takes a snapshot and releases redb's lock
+/// (`ARCHITECTURE.md` §9.3), so running one never blocks a `lore index` or another agent. The
+/// read-write path is the fallback for exactly one case — there is no store yet — so a first
+/// run still creates one and the command reports an empty graph in its own words rather than
+/// "no store at …".
+fn open_for_read(data_dir: &Path) -> anyhow::Result<Store> {
+    match Store::open_read_only(data_dir) {
+        Ok(s) => Ok(s),
+        // A real failure (held by a writer, or unreadable) when a store is actually there.
+        Err(e) if data_dir.join("graph.redb").exists() => Err(e),
+        Err(_) => Store::open_auto(data_dir),
+    }
+}
+
 /// Load the graph and start the axum HTTP canvas + API on `addr`.
 fn cmd_serve(addr: &str, data_dir: &Path) -> anyhow::Result<()> {
     lore::init_tracing();
-    let store = Store::open(data_dir)?;
+    let store = open_for_read(data_dir)?;
     if store.graph.node_count() == 0 {
         eprintln!("note: graph is empty — run `lore index` first.");
     }
@@ -246,9 +588,29 @@ fn cmd_serve(addr: &str, data_dir: &Path) -> anyhow::Result<()> {
 }
 
 /// Run a recall query against the graph; `--json` emits `RecallResult` for scripts/agents.
-fn cmd_ask(query: &str, data_dir: &Path, k: usize, json: bool) -> anyhow::Result<()> {
-    let store = Store::open(data_dir)?;
-    let result = lore::ask::recall(&store, query, k);
+///
+/// Plan selection, in order: an explicit `--intent` wins; else the router classifies when
+/// `LORE_INTENT_ROUTING=1`; else the baseline pipeline runs and nothing is classified at all.
+fn cmd_ask(
+    query: &str,
+    data_dir: &Path,
+    k: usize,
+    json: bool,
+    intent: Option<&str>,
+) -> anyhow::Result<()> {
+    use lore::intent::{RetrievalPlan, Router};
+
+    let store = open_for_read(data_dir)?;
+    let plan = match intent {
+        Some(tag) => RetrievalPlan::for_intent(parse_intent(tag)?),
+        None if lore::intent::routing_enabled() => {
+            let router = Router::from_env(data_dir);
+            let qv = store.embed_query(query);
+            router.plan(query, Some(&qv), &store.embedder_id())
+        }
+        None => RetrievalPlan::baseline(),
+    };
+    let result = lore::ask::recall_with_plan(&store, query, k, &plan);
     if json {
         // Machine-readable: the whole RecallResult (query, degraded, ranked evidence +
         // provenance). stdout only, so it pipes cleanly.
@@ -257,6 +619,9 @@ fn cmd_ask(query: &str, data_dir: &Path, k: usize, json: bool) -> anyhow::Result
     }
     if result.degraded {
         eprintln!("(no semantic index — lexical fallback; set LORE_EMBED_BACKEND=static + LORE_EMBED_MODEL for real embeddings)");
+    }
+    if let (Some(i), Some(by)) = (&result.intent, &result.routed_by) {
+        eprintln!("(ranked for intent `{i}` — routed by {by}, confidence {:.2})", plan.confidence);
     }
     if result.results.is_empty() {
         println!("nothing recalled for: {query}");
@@ -277,12 +642,37 @@ fn cmd_ask(query: &str, data_dir: &Path, k: usize, json: bool) -> anyhow::Result
     Ok(())
 }
 
+/// Print the continuity brief (§9.5) — the thing a starting or resuming session reads first.
+fn cmd_context(
+    data_dir: &Path,
+    repo: Option<String>,
+    focus: Option<String>,
+    since: Option<String>,
+    budget: usize,
+    format: &str,
+) -> anyhow::Result<()> {
+    let store = open_for_read(data_dir)?;
+    let req = lore::context::ContextRequest {
+        scope: repo,
+        focus,
+        since,
+        budget_tokens: budget.max(64),
+    };
+    let pack = lore::context::build(&store, &req);
+    match format {
+        "json" => println!("{}", serde_json::to_string_pretty(&pack)?),
+        "md" | "markdown" => print!("{}", pack.markdown),
+        other => anyhow::bail!("unknown --format {other:?} (known: md, json)"),
+    }
+    Ok(())
+}
+
 /// Start the MCP stdio memory server (feature `mcp`), or print the tool contract when absent.
 #[allow(unused_variables)]
-fn cmd_mcp(data_dir: &Path) -> anyhow::Result<()> {
+fn cmd_mcp(data_dir: &Path, read_only: bool) -> anyhow::Result<()> {
     #[cfg(feature = "mcp")]
     {
-        lore::mcp::serve_stdio(data_dir)
+        lore::mcp::serve_stdio(data_dir, read_only)
     }
     #[cfg(not(feature = "mcp"))]
     {
@@ -291,20 +681,349 @@ fn cmd_mcp(data_dir: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// Report what transcripts the named connector discovers on this machine.
-fn cmd_doctor(source: &str) -> anyhow::Result<()> {
-    let connector = ingest::by_id(source)
-        .with_context(|| format!("unknown source `{source}`"))?;
-    let files = connector.discover()?;
-    println!("connector `{}`: discovered {} transcript file(s)", connector.id(), files.len());
-    for f in files.iter().take(10) {
-        println!("  {}", f.display());
+/// Poll transcripts + repos and ingest only what changed (`ARCHITECTURE.md` §9.1).
+///
+/// A **poll loop**, deliberately, not an inotify watcher: a filesystem watcher means a new
+/// dependency (`notify`) for a workload whose per-tick cost is now one blake3 hash per
+/// transcript, and the default build's zero-dependency invariant is worth more than the
+/// latency difference. State the mechanism rather than implying events.
+///
+/// **The store is opened and closed per tick, on purpose.** redb's write lock excludes readers
+/// as well as writers, so a watcher that held it for its whole life would block every
+/// `lore mcp`/`lore context` on the machine — the exact starvation this workstream exists to
+/// remove. Holding it only for the ingest costs one rehydrate per tick and leaves the store
+/// free the rest of the time, which is what makes "one watcher + a swarm of read-only agents"
+/// an arrangement that actually runs.
+fn cmd_watch(
+    sessions: Option<PathBuf>,
+    repos: &[PathBuf],
+    sources: &[String],
+    data_dir: &Path,
+    interval: u64,
+    ticks: u64,
+) -> anyhow::Result<()> {
+    lore::init_tracing();
+    let connectors = resolve_connectors(sources)?;
+    check_sessions_scope(
+        sessions.is_some(),
+        &connectors.iter().map(|c| c.id()).collect::<Vec<_>>(),
+    )?;
+    let repo_ctxs = repo_contexts(repos, false)?;
+    let period = std::time::Duration::from_secs(interval.max(1));
+    println!(
+        "watching {} source(s) and {} repo(s) every {}s → {} (ctrl-c to stop)",
+        connectors.len(),
+        repo_ctxs.len(),
+        period.as_secs(),
+        data_dir.display()
+    );
+
+    // Re-crunching a repo is the expensive half (a symbol scan plus a git walk), so it only
+    // happens when HEAD actually moved — a commit is the event that changes the code graph.
+    // `None` on the first tick means "crunch it once to establish the baseline".
+    let mut heads: Vec<Option<String>> = vec![None; repo_ctxs.len()];
+    let mut first = true;
+    let mut tick = 0u64;
+    loop {
+        // A tick's failure is never the watcher's death. `Store::open` gives up on a lock
+        // conflict after a fraction of a second, which is exactly what a concurrent `lore index`
+        // causes — and every other call in here can fail transiently too. Exiting on the first
+        // one would stop the single writer a swarm of read-only agents is reading behind, which
+        // is the arrangement this command exists to provide. Log it and take the next tick.
+        // Startup validation (an unreadable `--repo`) already happened above, outside the loop.
+        match watch_tick(data_dir, &connectors, sessions.clone(), &repo_ctxs, &mut heads, first) {
+            // Only a tick that actually ran advances `first`; otherwise a failed first tick
+            // would skip the initial repo crunch forever.
+            Ok(()) => first = false,
+            Err(e) => eprintln!("  ! tick failed ({e}); retrying in {}s", period.as_secs()),
+        }
+
+        tick += 1;
+        if ticks > 0 && tick >= ticks {
+            return Ok(());
+        }
+        std::thread::sleep(period);
     }
-    if files.len() > 10 {
-        println!("  … and {} more", files.len() - 10);
+}
+
+/// One polling tick: feed what is new, re-crunch a repo whose HEAD moved, drain the inbox, and
+/// checkpoint if anything landed. Fallible as a whole so [`cmd_watch`] can survive a bad tick.
+///
+/// The store is opened and dropped inside this function, so the write lock is held for the
+/// ingest and released for the rest of the interval (`ARCHITECTURE.md` §9.3).
+fn watch_tick(
+    data_dir: &Path,
+    connectors: &[Box<dyn SessionSource>],
+    sessions: Option<PathBuf>,
+    repo_ctxs: &[RepoCtx],
+    heads: &mut [Option<String>],
+    first: bool,
+) -> anyhow::Result<()> {
+    let mut store = Store::open(data_dir)?;
+    let mut ingested = 0usize;
+    let mut turns = 0usize;
+    for connector in connectors {
+        for f in resolve_sessions(connector.as_ref(), sessions.clone())? {
+            match store.feed(connector.as_ref(), &f, false, |sess| {
+                if sess.commit.is_none() {
+                    stamp_contemporaneous_commit(sess, repo_ctxs);
+                }
+            }) {
+                Ok(lore::store::FeedOutcome::Ingested { turns: t, .. }) if t > 0 => {
+                    ingested += 1;
+                    turns += t;
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("  ! {}: {e}", f.display()),
+            }
+        }
     }
-    if files.is_empty() {
-        println!("  (none found — is the agent installed, and have you run a session?)");
+    let mut crunched = 0usize;
+    for (i, rc) in repo_ctxs.iter().enumerate() {
+        let head = lore::git::timeline(&rc.path, 1).and_then(|t| t.head);
+        if first || head != heads[i] {
+            store.ingest_repo(&rc.path)?;
+            heads[i] = head;
+            crunched += 1;
+        }
+    }
+    // Notes written by read-only agents in the swarm become everyone's memory here.
+    let drained = store.drain_inbox()?;
+    if ingested > 0 || drained > 0 || crunched > 0 {
+        store.detect_supersessions()?;
+        store.link_session_lineage()?;
+        store.save()?;
+        println!(
+            "+{turns} turn(s) from {ingested} session(s), {crunched} repo crunch(es), \
+             {drained} inbox record(s) → saved"
+        );
+    }
+    Ok(())
+}
+
+/// The `lore index` invocation a hook should run.
+///
+/// `--source all` because a hook cannot know which agent fired it, and the incremental feed
+/// makes the connectors it finds nothing for free.
+fn hook_command(repo: &Path, data_dir: &Path) -> String {
+    format!(
+        "lore index --source all --repo {} --data-dir {}",
+        repo.display(),
+        data_dir.display()
+    )
+}
+
+/// Merge a Claude Code hook into an existing settings file **without clobbering it**.
+///
+/// Returns the new file contents, or `None` when the hook is already installed (so re-running
+/// `install-hooks` is a no-op rather than a pile of duplicate hooks). Split out as a pure
+/// function over the JSON so the merge rules are testable without touching anyone's home
+/// directory — which is exactly the code that must not be "probably fine".
+fn merge_claude_hook(existing: &str, command: &str) -> anyhow::Result<Option<String>> {
+    let mut root: serde_json::Value = if existing.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        // Never overwrite a settings file we could not parse: the user has real configuration
+        // in there and a rewrite would destroy it.
+        serde_json::from_str(existing)
+            .context("settings file is not valid JSON — refusing to rewrite it")?
+    };
+    if !root.is_object() {
+        anyhow::bail!("settings file is not a JSON object — refusing to rewrite it");
+    }
+    let hooks = root
+        .as_object_mut()
+        .expect("checked above")
+        .entry("hooks")
+        .or_insert_with(|| serde_json::json!({}));
+    if !hooks.is_object() {
+        anyhow::bail!("`hooks` in the settings file is not an object — refusing to rewrite it");
+    }
+    let events = hooks
+        .as_object_mut()
+        .expect("checked above")
+        .entry("SessionEnd")
+        .or_insert_with(|| serde_json::json!([]));
+    let Some(list) = events.as_array_mut() else {
+        anyhow::bail!("`hooks.SessionEnd` is not an array — refusing to rewrite it");
+    };
+    // Idempotent: any existing entry that already runs this command means there is nothing to do.
+    // Compare the *decoded* command strings, never the serialized JSON — serialization doubles
+    // every backslash, so on Windows (where `repo` canonicalizes to `\\?\C:\...`) the text could
+    // never match `command` and every `install-hooks` run appended another SessionEnd entry.
+    // `contains` rather than `==` keeps a hand-edited wrapper (`lore index … || true`) counting as
+    // installed, and an entry with no `hooks` array is matched against itself, so the flat
+    // `{"type":"command","command":…}` shape is still recognised.
+    let installed = list.iter().any(|entry| {
+        let inner = entry
+            .get("hooks")
+            .and_then(|h| h.as_array())
+            .map(|v| v.as_slice())
+            .unwrap_or(std::slice::from_ref(entry));
+        inner
+            .iter()
+            .filter_map(|h| h.get("command").and_then(serde_json::Value::as_str))
+            .any(|c| c.contains(command))
+    });
+    if installed {
+        return Ok(None);
+    }
+    list.push(serde_json::json!({
+        "hooks": [ { "type": "command", "command": command } ]
+    }));
+    Ok(Some(serde_json::to_string_pretty(&root)? + "\n"))
+}
+
+/// Write `contents` to `path` atomically (temp file in the same directory, then rename), so an
+/// interrupted write can never leave a half-written settings file behind.
+fn write_atomic(path: &Path, contents: &str) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("lore-tmp");
+    std::fs::write(&tmp, contents)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Install the triggers that keep memory fresh without anyone remembering to (§9.1).
+///
+/// The Claude Code `SessionEnd` hook is the right trigger: the transcript is complete exactly
+/// when the session ends, which is precisely when its decisions become ingestible. The git
+/// `post-commit` hook covers the other half — the code graph moves when HEAD does.
+fn cmd_install_hooks(
+    scope: &str,
+    git: bool,
+    repo: Option<PathBuf>,
+    data_dir: &Path,
+    print: bool,
+) -> anyhow::Result<()> {
+    let repo = match repo {
+        Some(r) => r,
+        None => std::env::current_dir()?,
+    };
+    let repo = repo.canonicalize().unwrap_or(repo);
+    let command = hook_command(&repo, data_dir);
+
+    let settings = match scope {
+        "local" => repo.join(".claude/settings.local.json"),
+        "project" => repo.join(".claude/settings.json"),
+        "user" => {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .context("no HOME/USERPROFILE for --scope user")?;
+            PathBuf::from(home).join(".claude/settings.json")
+        }
+        other => anyhow::bail!("unknown --scope {other:?} (known: local, project, user)"),
+    };
+
+    let existing = std::fs::read_to_string(&settings).unwrap_or_default();
+    let merged = merge_claude_hook(&existing, &command)
+        .with_context(|| format!("merging the SessionEnd hook into {}", settings.display()))?;
+
+    let post_commit = repo.join(".git/hooks/post-commit");
+    let post_commit_body = format!("#!/bin/sh\n# installed by `lore install-hooks`\n{command}\n");
+
+    if print {
+        println!("would write {} :\n{}", settings.display(), merged.as_deref().unwrap_or("(already installed)"));
+        if git {
+            println!("would write {} :\n{post_commit_body}", post_commit.display());
+        }
+        return Ok(());
+    }
+
+    match merged {
+        Some(text) => {
+            write_atomic(&settings, &text)?;
+            println!("SessionEnd hook installed → {}", settings.display());
+        }
+        None => println!("SessionEnd hook already present in {}", settings.display()),
+    }
+
+    if git {
+        if !repo.join(".git").exists() {
+            anyhow::bail!("{} is not a git repository (no .git)", repo.display());
+        }
+        if post_commit.exists() {
+            // Someone else's hook is not ours to rewrite. Say what to add and where.
+            let body = std::fs::read_to_string(&post_commit).unwrap_or_default();
+            if body.contains(&command) {
+                println!("post-commit hook already runs lore → {}", post_commit.display());
+            } else {
+                println!(
+                    "{} already exists — add this line to it yourself:\n  {command}",
+                    post_commit.display()
+                );
+            }
+        } else {
+            write_atomic(&post_commit, &post_commit_body)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&post_commit, std::fs::Permissions::from_mode(0o755))?;
+            }
+            println!("post-commit hook installed → {}", post_commit.display());
+        }
+    }
+
+    println!("\nmemory now refreshes on session end{}. Read it back with:", if git { " and on commit" } else { "" });
+    println!("  lore context --repo {}", repo.display());
+    Ok(())
+}
+
+/// Report what transcripts each connector discovers on this machine.
+///
+/// Sweeps every connector by default: this is the "is this thing wired up?" command, and asking
+/// the user to guess which connector to interrogate — one at a time — is the opposite of that.
+/// A connector whose discovery errors is reported and skipped rather than aborting the sweep.
+fn cmd_doctor(source: Option<&str>) -> anyhow::Result<()> {
+    let connectors = match source {
+        Some(s) => vec![ingest::by_id(s)
+            .with_context(|| format!("unknown source `{s}` (known: {})", known_ids()))?],
+        None => ingest::registry(),
+    };
+
+    let mut total = 0usize;
+    let mut failures = 0usize;
+    for connector in &connectors {
+        match connector.discover() {
+            Ok(files) => {
+                total += files.len();
+                println!(
+                    "connector `{}`: discovered {} transcript file(s)",
+                    connector.id(),
+                    files.len()
+                );
+                for f in files.iter().take(10) {
+                    println!("  {}", f.display());
+                }
+                if files.len() > 10 {
+                    println!("  … and {} more", files.len() - 10);
+                }
+                if files.is_empty() {
+                    println!("  (none found — is the agent installed, and have you run a session?)");
+                }
+            }
+            Err(e) => {
+                failures += 1;
+                eprintln!("connector `{}`: discovery failed: {e}", connector.id());
+            }
+        }
+    }
+
+    // "Found nothing" and "couldn't look" are different answers, and only one of them is the
+    // user's to act on. Telling someone to go run a session when discovery itself broke sends
+    // them off to reproduce work they may already have hundreds of.
+    if !connectors.is_empty() && failures == connectors.len() {
+        anyhow::bail!("every connector failed discovery; see the errors above");
+    }
+    // Keyed on sweep mode, not connector count, so this still prints if the registry ever
+    // ships a single connector.
+    if total == 0 && source.is_none() {
+        println!(
+            "\nNo transcripts from any connector. loregraph reads what your agents already \
+             write to disk — run a session in Claude Code, Codex, or aider first."
+        );
     }
     Ok(())
 }
@@ -332,9 +1051,513 @@ fn same_git_tree(session_cwd: &Path, repo_root: &Path) -> bool {
     }
 }
 
+/// Parse an intent tag, listing the valid ones on failure (a typo should not need the manual).
+fn parse_intent(tag: &str) -> anyhow::Result<lore::intent::Intent> {
+    lore::intent::Intent::parse(tag).with_context(|| {
+        format!(
+            "unknown intent `{tag}` — expected one of: {}",
+            lore::intent::Intent::ALL
+                .iter()
+                .map(|i| i.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
+}
+
+/// `lore export` — write a portable bundle.
+fn cmd_export(
+    out: Option<&Path>,
+    scope: &str,
+    with_vectors: bool,
+    source: Option<String>,
+    data_dir: &Path,
+) -> anyhow::Result<()> {
+    use lore::bundle::{self, ExportOptions, Scope};
+
+    let scope = Scope::parse(scope)
+        .with_context(|| format!("unknown scope `{scope}` — expected `all` or `authored`"))?;
+    let store = open_for_read(data_dir)?;
+    let opts = ExportOptions { scope, with_vectors, source };
+
+    // stdout when no path (or `-`), so `lore export | ssh host lore import` works.
+    let to_stdout = out.is_none_or(|p| p.as_os_str() == "-");
+    let manifest = if to_stdout {
+        let stdout = std::io::stdout();
+        let mut w = std::io::BufWriter::new(stdout.lock());
+        bundle::export(&store, data_dir, &opts, &mut w)?
+    } else {
+        let path = out.expect("checked above");
+        let file = std::fs::File::create(path)
+            .with_context(|| format!("creating {}", path.display()))?;
+        let mut w = std::io::BufWriter::new(file);
+        bundle::export(&store, data_dir, &opts, &mut w)?
+    };
+
+    // Everything human goes to stderr, so it never contaminates a piped bundle.
+    let c = &manifest.counts;
+    eprintln!(
+        "exported scope `{}`: {} node(s), {} edge(s), {} vector slot(s), {} label(s){}",
+        manifest.scope,
+        c.nodes,
+        c.edges,
+        c.vectors,
+        c.labels,
+        if c.head { ", the trained head" } else { "" }
+    );
+    if let Some(p) = out.filter(|_| !to_stdout) {
+        eprintln!("wrote {}", p.display());
+    }
+    match &manifest.embedder {
+        Some(id) => eprintln!(
+            "vectors carried verbatim for embedder `{id}` — only importable under the same one"
+        ),
+        None => eprintln!(
+            "vectors omitted (portable): the importer recomputes them with its own embedder"
+        ),
+    }
+    eprintln!("note: {}", manifest.note);
+    Ok(())
+}
+
+/// `lore import` — merge a bundle in.
+fn cmd_import(
+    file: Option<&Path>,
+    dry_run: bool,
+    graph_only: bool,
+    data_dir: &Path,
+) -> anyhow::Result<()> {
+    use lore::bundle::{self, ImportOptions};
+
+    // Read and validate the whole bundle BEFORE opening the store for writing: a bad file should
+    // not have cost anyone the write lock.
+    let parsed = match file {
+        Some(p) if p.as_os_str() != "-" => {
+            let f = std::fs::File::open(p).with_context(|| format!("opening {}", p.display()))?;
+            bundle::read(std::io::BufReader::new(f))
+        }
+        _ => {
+            let stdin = std::io::stdin();
+            bundle::read(stdin.lock())
+        }
+    }
+    .context("reading the bundle")?;
+
+    let m = &parsed.manifest;
+    let created = chrono::DateTime::from_timestamp_millis(m.created_ms)
+        .map(|d| d.to_rfc3339())
+        .unwrap_or_else(|| m.created_ms.to_string());
+    println!("bundle    format v{} · written by lore {} · {created}", m.bundle_format, m.lore_version);
+    println!("scope     {} — {} node(s), {} edge(s), {} label(s){}",
+        m.scope, m.counts.nodes, m.counts.edges, m.counts.labels,
+        if m.counts.head { ", a trained head" } else { "" });
+    if let Some(src) = &m.source {
+        println!("source    {src}   (as stated by the sender — not verified)");
+    }
+    if parsed.skipped > 0 {
+        println!("WARNING   {} line(s) could not be parsed and will be ignored", parsed.skipped);
+    }
+    println!("note      {}", m.note);
+    println!();
+
+    // A dry run only reads, so it can use a snapshot and never contends for the write lock.
+    let mut store = if dry_run { open_for_read(data_dir)? } else { Store::open_auto(data_dir)? };
+    let report = bundle::import(
+        &mut store,
+        data_dir,
+        &parsed,
+        &ImportOptions { dry_run, graph_only },
+    )?;
+
+    let g = &report.graph;
+    let verb = if dry_run { "would add" } else { "added" };
+    println!(
+        "{verb}    {} new node(s), {} already known · {} new edge(s), {} already known",
+        g.nodes_new, g.nodes_existing, g.edges_new, g.edges_existing
+    );
+    if g.vectors_carried > 0 {
+        println!("vectors   {} adopted from the bundle (same embedder)", g.vectors_carried);
+    }
+    if g.vectors_reembedded > 0 {
+        println!("vectors   {} recomputed with this store's embedder", g.vectors_reembedded);
+    }
+    if report.vectors_rebased {
+        println!("          (the bundle's own vectors were from a different embedder, so they were discarded)");
+    }
+    if report.labels_added > 0 {
+        println!("labels    {} {}", report.labels_added, if dry_run { "would be recorded" } else { "recorded" });
+    }
+    if report.head_installed {
+        println!(
+            "head      {} — `LORE_INTENT_ROUTING=1` to use it",
+            if dry_run { "would be installed" } else { "installed" }
+        );
+    }
+    if let Some(why) = &report.head_skipped {
+        println!("head      SKIPPED — {why}");
+    }
+
+    if dry_run {
+        println!("\n--dry-run: nothing was written. Re-run without it to apply.");
+        return Ok(());
+    }
+
+    store.save()?;
+    if g.is_noop() {
+        println!("\nnothing new — this graph already knew everything in the bundle.");
+    } else {
+        println!("\ncheckpointed into {}", data_dir.display());
+    }
+    Ok(())
+}
+
+/// One live round-trip against the configured System-1 server (`lore intent status --probe`).
+///
+/// Split out so the `status` arm reads the same in both builds: without the feature there is no
+/// client to probe with, which is a configuration answer rather than a failure.
+#[cfg(feature = "systemone")]
+fn probe_systemone() -> anyhow::Result<String> {
+    let cfg = lore::systemone::SystemOneConfig::from_env()
+        .map_err(|why| anyhow::anyhow!("{why}"))?;
+    let describe = cfg.describe();
+    let model = lore::systemone::SystemOneClient::new(cfg).probe()?;
+    Ok(format!("OK — server answered as `{model}` ({describe})"))
+}
+
+#[cfg(not(feature = "systemone"))]
+fn probe_systemone() -> anyhow::Result<String> {
+    anyhow::bail!("this binary was built without --features systemone, so there is nothing to probe")
+}
+
+/// `lore intent <...>` — inspect and train the router.
+fn cmd_intent(cmd: IntentCmd) -> anyhow::Result<()> {
+    use lore::intent::{
+        self, append_label, head_path, labels_path, read_labels, training_samples, Label,
+        OnboardHead, Router, TrainConfig,
+    };
+
+    match cmd {
+        IntentCmd::Status { data_dir, probe } => {
+            println!("intent routing: {}", if intent::routing_enabled() {
+                "ON (LORE_INTENT_ROUTING)"
+            } else {
+                "off — set LORE_INTENT_ROUTING=1 to rank by intent, or pass `lore ask --intent <i>`"
+            });
+            println!("System-1 provider: {}", lore::systemone::status());
+            if probe {
+                match probe_systemone() {
+                    Ok(msg) => println!("probe:             {msg}"),
+                    Err(e) => println!("probe:             FAILED — {e}"),
+                }
+            }
+
+            let head = OnboardHead::load(&head_path(&data_dir));
+            match &head {
+                Ok(h) => println!(
+                    "onboard head:      trained on {} labels over {} classes ({}), embedder {}, dim {}",
+                    h.trained_on,
+                    h.classes.len(),
+                    h.classes.join("/"),
+                    h.embedder,
+                    h.dim
+                ),
+                Err(_) => println!(
+                    "onboard head:      none yet — label some queries, then `lore intent train`"
+                ),
+            }
+
+            let labels = read_labels(&data_dir).unwrap_or_default();
+            println!("labels:            {} at {}", labels.len(), labels_path(&data_dir).display());
+
+            println!("\nSystem-1 providers with presets (any other server on the same");
+            println!("`POST /v1/systemone` endpoint works via LORE_SYSTEMONE_ENDPOINT):");
+            for p in lore::systemone::PRESET_PROVIDERS {
+                println!(
+                    "  {:<10} {:<42} key {:<9} model {}",
+                    p.id(),
+                    p.default_endpoint().unwrap_or("-"),
+                    if p.requires_key() { "required" } else { "optional" },
+                    p.default_model().unwrap_or("-")
+                );
+            }
+
+            println!("\nintents:");
+            for i in intent::Intent::ALL {
+                println!("  {:<15} {}", i.as_str(), i.describe());
+            }
+            Ok(())
+        }
+
+        IntentCmd::Classify { query, data_dir, json } => {
+            let store = open_for_read(&data_dir)?;
+            let qv = store.embed_query(&query);
+            let embedder = store.embedder_id();
+
+            // Show every tier, not just the winner: that is what makes a surprising ranking
+            // diagnosable rather than mysterious.
+            let heur = intent::heuristic(&query);
+            let routed = Router::from_env(&data_dir).classify(&query, Some(&qv), &embedder);
+            let plan = routed.plan();
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "query": query,
+                        "intent": routed.intent.as_str(),
+                        "confidence": routed.confidence,
+                        "routed_by": routed.by,
+                        "heuristic": { "intent": heur.intent.as_str(), "confidence": heur.confidence },
+                        "plan": {
+                            "semantic": plan.weights.semantic,
+                            "recency": plan.weights.recency,
+                            "graph_seed": plan.weights.graph_seed,
+                            "lexical_base": plan.weights.lexical_base,
+                            "centrality": plan.weights.centrality,
+                            "expand_seeds": plan.expand_seeds,
+                            "pool_at_k8": plan.pool(8),
+                        },
+                    }))?
+                );
+                return Ok(());
+            }
+
+            println!("query:      {query}");
+            println!("intent:     {} (confidence {:.2}, via {})", routed.intent, routed.confidence, routed.by);
+            println!("            {}", routed.intent.describe());
+            if routed.by != "heuristic" {
+                println!("heuristic:  {} ({:.2}) — what the deterministic floor would have said",
+                    heur.intent, heur.confidence);
+            }
+            println!(
+                "plan:       semantic {:.2} · recency {:.2} · graph {:.2} · lexical {:.2} · centrality {:.2}",
+                plan.weights.semantic,
+                plan.weights.recency,
+                plan.weights.graph_seed,
+                plan.weights.lexical_base,
+                plan.weights.centrality
+            );
+            println!("            expand {} seeds · pool {} at k=8", plan.expand_seeds, plan.pool(8));
+            if !intent::routing_enabled() {
+                println!("\nnote: LORE_INTENT_ROUTING is off, so `lore ask` still runs the baseline plan.");
+            }
+            Ok(())
+        }
+
+        IntentCmd::Label { query, intent: tag, data_dir } => {
+            let parsed = parse_intent(&tag)?;
+            append_label(
+                &data_dir,
+                &Label {
+                    query: query.clone(),
+                    intent: parsed.as_str().to_string(),
+                    ts_ms: chrono::Utc::now().timestamp_millis(),
+                    source: "manual".to_string(),
+                },
+            )?;
+            let n = read_labels(&data_dir).unwrap_or_default().len();
+            println!("labelled `{query}` as {parsed} ({n} label(s) total)");
+            println!("next: `lore intent train` once at least 2 intents have labels.");
+            Ok(())
+        }
+
+        IntentCmd::Train { data_dir, epochs, lr, dry_run } => {
+            let store = open_for_read(&data_dir)?;
+            let labels = read_labels(&data_dir)?;
+            if labels.is_empty() {
+                anyhow::bail!(
+                    "no labels at {} — record some with `lore intent label \"<query>\" <intent>`",
+                    labels_path(&data_dir).display()
+                );
+            }
+            let samples = training_samples(&labels, |q| store.embed_query(q));
+            let cfg = TrainConfig { epochs, lr, ..TrainConfig::default() };
+            let head = OnboardHead::train(&store.embedder_id(), store.embedder_dim(), &samples, &cfg)?;
+
+            // Training accuracy is the honest number to print here: it is a fit report, NOT a
+            // generalization estimate, and on a few dozen labels it will look flattering. The
+            // held-out figure is the release gate (PLAN.md §5.4 J7), measured separately.
+            let correct = samples
+                .iter()
+                .filter(|(v, want)| {
+                    head.predict(&store.embedder_id(), v).map(|(got, _)| got == *want).unwrap_or(false)
+                })
+                .count();
+            println!(
+                "fitted {} labels over {} classes ({}) — training accuracy {}/{}",
+                head.trained_on,
+                head.classes.len(),
+                head.classes.join("/"),
+                correct,
+                samples.len()
+            );
+            println!("(training accuracy is a fit report, not a generalization estimate)");
+
+            if dry_run {
+                println!("--dry-run: head not written");
+                return Ok(());
+            }
+            let path = head_path(&data_dir);
+            head.save(&path)?;
+            println!("wrote {}", path.display());
+            println!("enable it with LORE_INTENT_ROUTING=1 (or `lore ask --intent <i>` to force a plan).");
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_session_end_hook_merges_and_never_clobbers() {
+        let cmd = "lore index --source all --repo /r --data-dir .lore";
+        // Fresh file.
+        let out = merge_claude_hook("", cmd).unwrap().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["hooks"]["SessionEnd"][0]["hooks"][0]["command"], cmd);
+
+        // Existing settings survive intact, and a second install is a no-op rather than a
+        // duplicate hook.
+        let existing = r#"{"model":"opus","hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"echo hi"}]}]}}"#;
+        let merged = merge_claude_hook(existing, cmd).unwrap().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(v["model"], "opus", "unrelated settings are preserved");
+        assert_eq!(v["hooks"]["SessionEnd"].as_array().unwrap().len(), 2, "the other hook stays");
+        assert!(merge_claude_hook(&merged, cmd).unwrap().is_none(), "installing twice is a no-op");
+
+        // A Windows repo path is all backslashes (canonicalize gives the `\\?\C:\…` form), and
+        // JSON escapes every one of them. Matching against the serialized text missed the entry
+        // and appended a duplicate hook on every `install-hooks` run.
+        let win = r"lore index --source all --repo \\?\C:\Users\me\proj --data-dir .lore";
+        let once = merge_claude_hook("", win).unwrap().unwrap();
+        assert!(
+            merge_claude_hook(&once, win).unwrap().is_none(),
+            "installing twice with a Windows path is a no-op"
+        );
+
+        // A hook someone hand-edited, or wrote without the `hooks` wrapper, still counts as
+        // installed — the idempotency check must not get stricter than it was.
+        let flat = format!(r#"{{"hooks":{{"SessionEnd":[{{"type":"command","command":"{cmd}"}}]}}}}"#);
+        assert!(merge_claude_hook(&flat, cmd).unwrap().is_none(), "a flat entry is recognised");
+        let wrapped = format!(
+            r#"{{"hooks":{{"SessionEnd":[{{"hooks":[{{"type":"command","command":"{cmd} || true"}}]}}]}}}}"#
+        );
+        assert!(
+            merge_claude_hook(&wrapped, cmd).unwrap().is_none(),
+            "a wrapped command counts as installed"
+        );
+
+        // Anything we cannot parse or cannot merge into is refused, never rewritten.
+        assert!(merge_claude_hook("{not json", cmd).is_err());
+        assert!(merge_claude_hook("[1,2,3]", cmd).is_err());
+        assert!(merge_claude_hook(r#"{"hooks":{"SessionEnd":"nope"}}"#, cmd).is_err());
+    }
+
+    fn ctx(canon: &Path) -> RepoCtx {
+        RepoCtx { path: canon.to_path_buf(), canon: canon.to_path_buf(), timeline: None }
+    }
+
+    fn ids(cs: &[Box<dyn SessionSource>]) -> Vec<&'static str> {
+        cs.iter().map(|c| c.id()).collect()
+    }
+
+    #[test]
+    fn source_all_expands_to_every_connector() {
+        let all = resolve_connectors(&["all".to_string()]).unwrap();
+        assert_eq!(ids(&all), ids(&ingest::registry()), "`all` is the whole registry");
+        assert!(all.len() >= 3, "claude_code + codex + aider ship today");
+        // case-insensitive, and wins even when mixed with explicit ids
+        let mixed = resolve_connectors(&["codex".into(), "ALL".into()]).unwrap();
+        assert_eq!(ids(&mixed), ids(&all));
+    }
+
+    #[test]
+    fn explicit_sources_keep_order_and_dedupe() {
+        let cs = resolve_connectors(&["codex".into(), "claude_code".into()]).unwrap();
+        assert_eq!(ids(&cs), vec!["codex", "claude_code"], "user order is preserved");
+        // A repeated id must not ingest the same transcripts twice.
+        let dup = resolve_connectors(&["aider".into(), "aider".into(), "codex".into()]).unwrap();
+        assert_eq!(ids(&dup), vec!["aider", "codex"]);
+    }
+
+    #[test]
+    fn unknown_source_names_the_valid_ids() {
+        // `Vec<Box<dyn SessionSource>>` isn't Debug, so unwrap_err() doesn't apply here.
+        let err = match resolve_connectors(&["cursor".to_string()]) {
+            Ok(_) => panic!("an unknown connector id must be rejected, not silently skipped"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("cursor"), "echoes what was passed: {err}");
+        assert!(err.contains("claude_code") && err.contains("all"), "lists the options: {err}");
+    }
+
+    #[test]
+    fn sessions_path_is_refused_only_for_several_connectors() {
+        // The ordinary single-file case must keep working.
+        assert!(check_sessions_scope(true, &["claude_code"]).is_ok());
+        // No --sessions: any number of connectors is fine (that's the point of --source all).
+        assert!(check_sessions_scope(false, &["claude_code", "codex", "aider"]).is_ok());
+
+        let err = match check_sessions_scope(true, &["claude_code", "codex"]) {
+            Ok(()) => panic!("one transcript path cannot be parsed by two connectors"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("claude_code, codex"), "names the offenders: {err}");
+    }
+
+    #[test]
+    fn known_ids_comes_from_the_registry() {
+        // Hardcoding the list is how error messages start lying once a connector is added.
+        let ids = known_ids();
+        for c in ingest::registry() {
+            assert!(ids.contains(c.id()), "`{}` missing from {ids:?}", c.id());
+        }
+    }
+
+    #[test]
+    fn most_specific_repo_wins_over_an_enclosing_one() {
+        // /root and /root/nested both crunched, no intervening .git: a session in the nested
+        // dir must anchor to the nested repo, not inherit the outer repo's HEAD.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let nested = root.join("nested");
+        std::fs::create_dir_all(nested.join("src")).unwrap();
+
+        let repos = [ctx(&root), ctx(&nested)];
+        let picked = most_specific_repo(&nested.join("src"), &repos).unwrap();
+        assert_eq!(picked.canon, nested, "longest matching path wins");
+
+        // Order must not matter.
+        let reversed = [ctx(&nested), ctx(&root)];
+        assert_eq!(most_specific_repo(&nested.join("src"), &reversed).unwrap().canon, nested);
+
+        // A dir under the outer repo only still anchors to the outer repo.
+        assert_eq!(most_specific_repo(&root, &repos).unwrap().canon, root);
+    }
+
+    #[test]
+    fn a_session_outside_every_repo_is_never_anchored() {
+        // The provenance wedge depends on never stamping a commit we can't justify.
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let repos = [ctx(&a.path().canonicalize().unwrap())];
+        assert!(most_specific_repo(&b.path().canonicalize().unwrap(), &repos).is_none());
+        assert!(most_specific_repo(&a.path().canonicalize().unwrap(), &[]).is_none());
+    }
+
+    #[test]
+    fn a_nested_repo_with_its_own_git_is_not_anchored_to_the_outer() {
+        // Submodule / inner worktree: same_git_tree rejects it, so an outer --repo must not
+        // claim it even though the path is a prefix.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let inner = root.join("vendor/inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::create_dir(inner.join(".git")).unwrap();
+        assert!(most_specific_repo(&inner, &[ctx(&root)]).is_none());
+    }
 
     #[test]
     fn same_git_tree_exact_root() {

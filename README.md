@@ -1,3 +1,5 @@
+<img src="docs/images/loregraph-logo.svg" alt="" width="72">
+
 # loregraph
 
 **loregraph** is a single static, zero-dependency Rust binary that reads the chat
@@ -9,8 +11,9 @@ browsable by humans on a pan/zoom canvas and queryable by the agents
 themselves over MCP (read tools plus one append-only note), so nobody re-asks the
 model what was already decided.
 
-> **Status: early PoC — the core slice runs today.** `lore index` / `ask` / `serve`
-> (canvas) / `doctor` work now, and the MCP server runs behind `--features mcp` (see
+> **Status: early PoC — the core slice runs today.** `lore index` / `ask` / `context` /
+> `serve` (canvas) / `watch` / `install-hooks` / `doctor` work now, and the MCP server ships
+> **in the released binaries** (see
 > [Quick start](#quick-start)). Still planned per [`PLAN.md`](./PLAN.md) (phases
 > PoC → MVP → Beta → GA): the aider / Cursor / OpenRouter connectors, the
 > Cytoscape/Sigma renderer tiers (the PoC canvas is a hand-rolled Canvas2D renderer),
@@ -35,6 +38,11 @@ at once:
 4. **Serves that graph two ways** — a human pan/zoom canvas (embedded SPA, no Node
    toolchain), and a **read-mostly MCP server** (read tools plus one append-only
    `memory.note`) the coding agent queries to self-recall instead of re-asking the model.
+5. **Keeps that memory continuous across sessions** — a refresh reads only what is new, a
+   `memory.context` brief hands a starting session what was already decided within a token
+   budget, and a cursor makes the next call a delta, so reconnecting after a crash costs
+   almost nothing. Several agents share one graph without a server (see
+   [Running several agents](#running-several-agents-against-one-memory)).
 
 The default build is **pure Rust, static musl, with zero Python / C / ML / network
 dependencies** — it runs disconnected, on a laptop, in a locked-down CI runner, or on
@@ -85,8 +93,9 @@ flowchart TB
   subgraph sources ["sources — read-only, the user's own data"]
     cc["Claude Code JSONL<br/>~/.claude/projects/&lt;slug&gt;/*.jsonl"]
     cdx["Codex CLI rollouts<br/>~/.codex/sessions/*.jsonl"]
+    aid["aider markdown<br/>.aider.chat.history.md (repo root · $LORE_AIDER_DIR)"]
     repo["repo + git history (gix) + ADRs"]
-    aid["aider · Cursor<br/>(design target)"]
+    cur["Cursor<br/>(design target)"]
   end
   subgraph ingest ["ingest (synchronous) — redact → WalRecord batch"]
     redact["redact-on-ingest (secrets) → &lt;redacted:kind:hash&gt;"]
@@ -109,8 +118,9 @@ flowchart TB
   agent["coding agent"]
   cc --> ingest
   cdx --> ingest
+  aid --> ingest
   repo --> ingest
-  aid -. planned .-> ingest
+  cur -. planned .-> ingest
   ingest --> wal --> store --> mem --> rk
   rk --> canvas & mcp
   store --> canvas
@@ -143,9 +153,9 @@ does not cannibalize them; they compose.
 |---|---|---|
 | **recall (61)** | semantic **wire cache** in front of an LLM proxy; on a hit it replays a stored completion | loregraph is NOT a cache and never sits on the request hot path. recall avoids re-*calling* the model; loregraph avoids re-*asking* the agent. No runtime coupling. |
 | **evald (62)** | **OTLP / OpenInference trace store** + offline eval runner (`:4318`) | loregraph is NOT a trace store. evald answers "was this run good?"; loregraph answers "what did we decide and build?". loregraph *may* read evald spans as one more source (read-through, not re-ingest). |
-| **MCPd (58)** | MCP **gateway & governance plane** in the data path | loregraph IS one MCP *server* (a memory provider) that MCPd can front; it is governed BY MCPd, it does not govern. They stack. |
+| **MCPdef (58)** | MCP **gateway & governance plane** in the data path | loregraph IS one MCP *server* (a memory provider) that MCPdef can front; it is governed BY MCPdef, it does not govern. They stack. |
 
-The composition is: MCPd in front, loregraph behind, loregraph reading recall / evald
+The composition is: MCPdef in front, loregraph behind, loregraph reading recall / evald
 output as additional sources.
 
 ## Install
@@ -176,13 +186,15 @@ cargo install --git https://github.com/lucheeseng827/loregraph loregraph
 
 Or grab a tarball from [Releases](https://github.com/lucheeseng827/loregraph/releases) and
 verify it against `SHA256SUMS`. Opt-in features (`mcp`, `neural`, `byo-llm`, `index-hnsw`) are
-source-only — build with `cargo install loregraph --features <name>`.
+`mcp` is **built into the released binaries and the Docker image** (pure Rust, so the air-gap
+invariant holds). `neural` / `byo-llm` / `index-hnsw` remain source-only — build with
+`cargo install loregraph --features <name>`.
 
 ## Quick start
 
-> **Status: the PoC slice works today.** `index` / `ask` / `serve` (canvas) / `doctor` run
-> now, and the MCP server runs behind `--features mcp`. The Claude Code and Codex connectors
-> ingest today. Still planned per [`PLAN.md`](./PLAN.md): the aider / Cursor / OpenRouter
+> **Status: the PoC slice works today.** `index` / `ask` / `serve` (canvas) / `intent` /
+> `doctor` run now, and the MCP server ships in the released binaries. The Claude Code, Codex, and aider
+> connectors ingest today. Still planned per [`PLAN.md`](./PLAN.md): the Cursor / OpenRouter
 > connectors and the Cytoscape/Sigma renderer tiers
 > (the PoC canvas is a hand-rolled Canvas2D renderer).
 
@@ -202,10 +214,59 @@ lore ask "what did we decide about retries?"
 #    each with citable provenance (session_id + commit).
 lore ask "..." --json        # machine-readable RecallResult for scripts / agents
 
-# 4. let the agent recall it itself — over MCP (stdio)            ✅ works today (--features mcp)
-cargo build --features mcp        # opt-in: pulls the rmcp SDK
-lore mcp --data-dir .lore       # stdio MCP server: memory.search / recall_decision /
-#                                 related / timeline + memory.note (append-only)
+# 3b. brief a session that is starting (or resuming)                       ✅ works today
+lore context --repo . --budget 1500
+#    decisions of record, notes, recent sessions, files in play — budgeted to a token
+#    count and printed as paste-ready markdown (also the CLAUDE.md / AGENTS.md bridge).
+#    It prints a cursor; pass it back and you get only what changed since:
+lore context --repo . --since 'lore1:ab12cd34:1757000000000'
+#    → "Nothing new since your cursor" costs a couple of dozen tokens instead of a re-read.
+
+# 3c. tune recall to the question you actually asked                       ✅ new in 0.2.0
+lore intent classify "what happened yesterday"
+#    → timeline (confidence 1.00, via heuristic). A "what did we decide" query and a
+#      "what happened yesterday" query want opposite weightings; ranking both the same way
+#      is why a decision from May can answer "yesterday". Force a plan per query:
+lore ask "the storage engine" --intent decision
+#
+#    …or teach it YOUR phrasing. The onboard head is a small classifier trained on your own
+#    labelled queries — pure Rust, no model download, no network, runs air-gapped:
+lore intent label "the storage engine" decision
+lore intent label "anything new this week" timeline
+lore intent train                       # fits in milliseconds, writes .lore/intent/head.json
+LORE_INTENT_ROUTING=1 lore ask "the storage engine"
+#    Routing is OFF by default — a ranking change ships on a published recall@k, not on
+#    plausibility (PLAN.md §5.4). `lore intent status` shows which tier is answering.
+#
+#    Optional: hand the classifying to a System-1 model — one that returns a typed answer plus a
+#    calibrated probability in ~100ms instead of generating text. Built with
+#    `--features systemone`, one client speaks the shared `POST /v1/systemone` protocol, so it
+#    reaches the hosted service OR a server you run yourself:
+#      LORE_SYSTEMONE_PROVIDER=von      lore intent status --probe   # self-hosted, no key
+#      LORE_SYSTEMONE_PROVIDER=openjev  lore intent status --probe   # self-hosted, key optional
+#      LORE_SYSTEMONE_ENDPOINT=http://10.0.0.7:9000 LORE_SYSTEMONE_MODEL=…   # any other
+#      LORE_SYSTEMONE_API_KEY=…         lore intent status --probe   # the hosted one
+#    `--probe` makes one real request and reports the model the server answered as. A local
+#    endpoint needs no credential and bypasses any HTTP_PROXY. Whatever you point it at, it
+#    degrades to the onboard head and then to cue phrases, so nothing it does can fail a recall.
+
+# 3d. hand the graph to someone else — or to another machine                ✅ new in 0.2.0
+lore export --out team.lorebundle --source "alice@acme"
+#    one file, no service and no account. Send it however you already send files.
+lore import team.lorebundle --dry-run   # what would change, without changing anything
+lore import team.lorebundle
+#    Merging is an UPSERT, not a reconciliation: node ids are content-addressed, so importing
+#    twice is a no-op and two people's graphs join by union. Nothing guesses at a conflict.
+lore export --scope authored            # just the part no re-index could rebuild:
+#                                         your notes, your intent labels, your trained head
+#    Embeddings are rebased to the importer's own embedder, so a bundle is portable even when
+#    the two sides run different ones (`--with-vectors` carries them for your own 2nd machine).
+
+# 4. let the agent recall it itself — over MCP (stdio)            ✅ works today, in the release build
+#    (building from source? add --features mcp; the published binaries already have it)
+lore mcp --data-dir .lore       # stdio MCP server: memory.context (start here) +
+#                                 memory.search / recall_decision / related / timeline +
+#                                 memory.note (append-only)
 #
 #    Wire it into Claude Code — project .mcp.json:
 #      { "mcpServers": { "loregraph": { "command": "lore",
@@ -213,9 +274,31 @@ lore mcp --data-dir .lore       # stdio MCP server: memory.search / recall_decis
 #    or:  claude mcp add loregraph -- lore mcp --data-dir .lore
 #    then the agent calls memory.recall_decision instead of re-asking the model.
 
+# 5. keep it fresh without remembering to                                 ✅ works today
+lore install-hooks --git        # a Claude Code SessionEnd hook + a git post-commit hook
+#    (merged into .claude/settings.local.json; never clobbers what is already there,
+#     and `--print` shows exactly what it would write)
+lore watch --repo . --interval 15   # or poll: tails transcripts, re-crunches on a new commit
+
 # diagnostics                                                              ✅ works today
-lore doctor                     # per-connector discovery + "N unrecognized lines (drift)"
+lore doctor --source claude_code   # lists the transcript files that connector discovers
 ```
+
+### Running several agents against one memory
+
+A refresh is incremental (unchanged transcripts are skipped by a content fingerprint; a
+transcript that grew is read from where the last run stopped), and reads never take the write
+lock — `ask`, `context` and `serve` snapshot the store and let go, so they never block an index:
+
+```bash
+lore watch --repo . &                    # one writer: tails transcripts, drains notes
+lore mcp --read-only --data-dir .lore    # any number of agents, sharing one graph
+```
+
+A read-only agent's `memory.note` is not lost: it is fsynced to an append-only inbox segment
+that the next writer folds in. The agent recalls its own note immediately; everyone else sees
+it after that drain. And a read-only server refreshes its snapshot when the writer moves on,
+so its memory is not frozen at process start.
 
 ### Worked example (a real run)
 
@@ -228,7 +311,7 @@ source claude_code: 72 transcript file(s)
 repo at HEAD 9967ec0c: 1000 commit(s) for provenance anchoring
 ingested 72 session(s), 45560 turn(s)
 crunched repo .
-graph: 24421 nodes, 27155 edges, 23270 embeddings → /tmp/lore
+graph: 24421 nodes, 27155 edges, 23270 embeddings (brute-force (exact cosine)) → /tmp/lore
 
 $ lore ask "redb durable store decision" --data-dir /tmp/lore
 recalled 3 memor(ies) for: redb durable store decision
@@ -244,14 +327,17 @@ loregraph canvas + API on http://127.0.0.1:7700   # open it; query /v1/graph, /v
 Every value node cites `session_id` **and** the contemporaneous `commit` — the commit that
 was HEAD when that session ran (a session in a *subdirectory* of the repo is anchored to the
 repo it lives under, not just an exact-path match). Re-running `index` is idempotent
-(content-addressed), so it is safe to wire into a cron / post-commit hook.
+(content-addressed) **and incremental** — a second run over unchanged transcripts reads no
+records and writes no rows — which is what makes `lore install-hooks` a hook you leave on.
 
 > **Provenance vs ranking, honestly:** as the run above shows, the right memory surfaces
 > *with* full provenance — but short symbol names (`ts`, `diff`) also crowd the list. The
 > wedge is the provenance + graph structure, which is solid; the *default* embedder
 > (`HashEmbedder`, a deps-free lexical token-bag) is weak at semantic ranking. Real local
-> embeddings land behind the `localmodel` feature; the PoC leads with exact + structural
-> links, not embedding quality (see [`PLAN.md`](./PLAN.md) §5).
+> embeddings are a runtime switch — `LORE_EMBED_BACKEND=static` with a local vectors file
+> (no build change), or `LORE_EMBED_BACKEND=neural` with `--features neural` — see
+> [`docs/CONFIG.md`](./docs/CONFIG.md); the PoC leads with exact + structural links, not
+> default-embedder ranking (see [`PLAN.md`](./PLAN.md) §5).
 
 ## License
 
@@ -270,6 +356,16 @@ Contributions are accepted under the Developer Certificate of Origin (a
 - [`PLAN.md`](./PLAN.md) — phased build plan (PoC → MVP → Beta → GA), architecture,
   data model, crate stack. *(public)*
 - [`ARCHITECTURE.md`](./ARCHITECTURE.md) — store / commit protocol, graph model, layout
-  pipeline, MCP surface, the four seams. *(public)*
+  pipeline, MCP surface, the four seams, and §9 continuity (incremental feed, snapshot
+  readers, the note inbox, the context pack). *(public)*
+- [`docs/CONFIG.md`](./docs/CONFIG.md) — every knob: CLI flags per subcommand, the
+  `LORE_*` env vars, connectors, cargo features, on-disk format/compat notes. *(public)*
+- [`docs/API.md`](./docs/API.md) — the `:7700` HTTP routes and the six MCP tools, with
+  example calls and responses. *(public)*
+- [`docs/OPERATIONS.md`](./docs/OPERATIONS.md) — ops runbook: the `--data-dir` state +
+  crash-recovery semantics, backup (the graph is a derived artifact), upgrade,
+  symptom-first troubleshooting, security posture. *(public)*
 - [`BENCHMARKS.md`](./BENCHMARKS.md) — measured performance + headroom (index time, RSS,
   recall/API latency, on-disk size) and the per-node overhead model. *(public)*
+- [`CHANGELOG.md`](./CHANGELOG.md) — what changed per release, and the posture notes that go
+  with it. *(public)*

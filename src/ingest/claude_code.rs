@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
-use super::SessionSource;
+use super::{complete_lines, Resume, SessionSlice, SessionSource};
 use crate::model::{AgentKind, CanonicalSession, MessageKind, Turn};
 use crate::redact;
 
@@ -55,89 +55,128 @@ impl SessionSource for ClaudeCode {
     }
 
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
-        let text = std::fs::read_to_string(path)
+        let bytes = std::fs::read(path)
             .with_context(|| format!("reading transcript {}", path.display()))?;
+        Ok(parse(path, &bytes, None).session)
+    }
 
-        let native_session_id = path
-            .file_stem()
+    /// Claude Code **appends** to its JSONL for the life of a session, so a byte offset is a
+    /// valid resume point — which is what lets `lore index` tail a transcript that is still
+    /// being written instead of re-parsing 47k turns to find the four that are new.
+    fn resumable(&self) -> bool {
+        true
+    }
+
+    fn read_slice(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        resume: Option<&Resume>,
+    ) -> anyhow::Result<SessionSlice> {
+        Ok(parse(path, bytes, resume))
+    }
+}
+
+/// Parse the transcript at `path` from `bytes`, optionally resuming after an earlier read.
+///
+/// Everything session-level (`cwd`, commit, `version`, start time) is seeded from the resume
+/// header, because a tail read may never see the records that carry it — and dropping that would
+/// hand the graph a session with no provenance, which is the one thing the wedge cannot afford.
+fn parse(path: &Path, bytes: &[u8], resume: Option<&Resume>) -> SessionSlice {
+    let (lines, consumed) = complete_lines(bytes, resume.map(|r| r.offset).unwrap_or(0));
+    let header = resume.map(|r| r.header.clone()).unwrap_or_default();
+
+    let native_session_id = if header.native_session_id.is_empty() {
+        path.file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("unknown")
-            .to_string();
+            .to_string()
+    } else {
+        header.native_session_id.clone()
+    };
 
-        let mut turns: Vec<Turn> = Vec::new();
-        let mut repo_root: Option<String> = None;
-        let mut commit: Option<String> = None;
-        let mut connector_version: Option<String> = None;
-        let mut started_at_ms: Option<i64> = None;
+    let mut turns: Vec<Turn> = Vec::new();
+    let mut next_index = resume.map(|r| r.next_index).unwrap_or(0);
+    let mut repo_root = header.repo_root.clone();
+    let mut commit = header.commit.clone();
+    let mut connector_version = header.connector_version.clone();
+    let mut started_at_ms = header.started_at_ms;
 
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            // Lenient: a corrupt/partial line is skipped, never fatal.
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
+    for line in lines {
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue; // non-UTF-8 line: lenient, same as a torn one
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // Lenient: a corrupt/partial line is skipped, never fatal.
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
 
-            // Session-level context, taken from the first record that carries it.
-            if repo_root.is_none() {
-                repo_root = v.get("cwd").and_then(|x| x.as_str()).map(str::to_string);
-            }
-            if commit.is_none() {
-                // Only accept an actual commit SHA — NOT `gitBranch` (a branch name like
-                // `main` is not a commit identity and would create unjoinable provenance).
-                commit = v
-                    .get("gitCommit")
-                    .or_else(|| v.get("commit"))
-                    .and_then(|x| x.as_str())
-                    .filter(|s| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .map(str::to_string);
-            }
-            if connector_version.is_none() {
-                connector_version = v.get("version").and_then(|x| x.as_str()).map(str::to_string);
-            }
-
-            let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
-            let kind = match typ {
-                "user" => MessageKind::User,
-                "assistant" => MessageKind::Assistant,
-                "system" => MessageKind::System,
-                "summary" => MessageKind::Summary,
-                _ => MessageKind::Unknown, // queue-operation / attachment / last-prompt / …
-            };
-
-            let ts_ms = v
-                .get("timestamp")
+        // Session-level context, taken from the first record that carries it.
+        if repo_root.is_none() {
+            repo_root = v.get("cwd").and_then(|x| x.as_str()).map(str::to_string);
+        }
+        if commit.is_none() {
+            // Only accept an actual commit SHA — NOT `gitBranch` (a branch name like
+            // `main` is not a commit identity and would create unjoinable provenance).
+            commit = v
+                .get("gitCommit")
+                .or_else(|| v.get("commit"))
                 .and_then(|x| x.as_str())
-                .and_then(parse_iso_ms);
-            if started_at_ms.is_none() {
-                started_at_ms = ts_ms;
-            }
-
-            let mut text_buf = String::new();
-            let mut touched = Vec::new();
-
-            if typ == "summary" {
-                if let Some(s) = v.get("summary").and_then(|x| x.as_str()) {
-                    text_buf.push_str(s);
-                }
-            } else if let Some(msg) = v.get("message") {
-                extract_message(msg, &mut text_buf, &mut touched);
-            }
-
-            let text_buf = redact::redact(&text_buf);
-            turns.push(Turn {
-                index: turns.len(),
-                kind,
-                text: text_buf,
-                ts_ms,
-                touched_files: touched,
-                raw: v,
-            });
+                .filter(|s| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(str::to_string);
+        }
+        if connector_version.is_none() {
+            connector_version = v.get("version").and_then(|x| x.as_str()).map(str::to_string);
         }
 
-        Ok(CanonicalSession {
+        let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        let kind = match typ {
+            "user" => MessageKind::User,
+            "assistant" => MessageKind::Assistant,
+            "system" => MessageKind::System,
+            "summary" => MessageKind::Summary,
+            _ => MessageKind::Unknown, // queue-operation / attachment / last-prompt / …
+        };
+
+        let ts_ms = v
+            .get("timestamp")
+            .and_then(|x| x.as_str())
+            .and_then(parse_iso_ms);
+        if started_at_ms.is_none() {
+            started_at_ms = ts_ms;
+        }
+
+        let mut text_buf = String::new();
+        let mut touched = Vec::new();
+
+        if typ == "summary" {
+            if let Some(s) = v.get("summary").and_then(|x| x.as_str()) {
+                text_buf.push_str(s);
+            }
+        } else if let Some(msg) = v.get("message") {
+            extract_message(msg, &mut text_buf, &mut touched);
+        }
+
+        let text_buf = redact::redact(&text_buf);
+        turns.push(Turn {
+            // Absolute, continuing the cursor's counter: node identity is
+            // `session:index:hash(text)`, so a restarted counter forks every node.
+            index: next_index,
+            kind,
+            text: text_buf,
+            ts_ms,
+            touched_files: touched,
+            raw: v,
+        });
+        next_index += 1;
+    }
+
+    SessionSlice {
+        session: CanonicalSession {
             native_session_id,
             agent: AgentKind::ClaudeCode,
             repo_root,
@@ -146,7 +185,10 @@ impl SessionSource for ClaudeCode {
             source_path: Some(path.display().to_string()),
             connector_version,
             turns,
-        })
+        },
+        consumed,
+        next_index,
+        incremental: resume.is_some(),
     }
 }
 

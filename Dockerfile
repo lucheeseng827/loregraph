@@ -8,15 +8,18 @@
 #
 #   docker buildx build --platform linux/amd64,linux/arm64 -t mancube/loregraph .
 #
-# Default (air-gap) feature set only — the `mcp` / `neural` / `byo-llm` / `index-hnsw` features
-# are opt-in and built from source by users who want them.
+# Ships the default (air-gap) feature set PLUS `mcp`: rmcp + schemars are pure Rust with no C
+# and no network at rest, so the fully-static musl link and the air-gap property are unchanged,
+# and `lore mcp` in the image is a real server rather than a printout of its own tool contract.
+# `neural` / `byo-llm` stay opt-in (they add weight or network); `index-hnsw` stays off until its
+# full-rebuild-per-changed-vector behaviour on re-index is fixed.
 
 FROM rust:1-alpine AS build
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY . .
 # Alpine's host target is *-unknown-linux-musl → a fully static binary by default.
-RUN cargo build --release --bin lore && \
+RUN cargo build --release --bin lore --features mcp && \
     strip target/release/lore
 
 FROM gcr.io/distroless/static-debian12:nonroot
