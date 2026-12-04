@@ -47,6 +47,22 @@ impl BruteForceIndex {
         self.entries.is_empty()
     }
 
+    /// Drop `id`'s vector. Returns whether anything was there.
+    ///
+    /// `swap_remove` keeps `entries` dense, so the memory is genuinely reclaimed rather than
+    /// merely hidden — which means the entry that moved into the freed slot needs its `pos`
+    /// fixed up. Getting that wrong would leave a live vector unreachable *and* a stale slot
+    /// pointing at another node's data, which is why this is a method and not a line at the
+    /// call site.
+    pub fn remove(&mut self, id: NodeId) -> bool {
+        let Some(slot) = self.pos.remove(&id) else { return false };
+        self.entries.swap_remove(slot);
+        if let Some(moved) = self.entries.get(slot) {
+            self.pos.insert(moved.id, slot);
+        }
+        true
+    }
+
     /// Idempotent O(1): re-inserting a node id replaces its vector in place.
     pub fn upsert(&mut self, id: NodeId, vec: Vec<f32>) {
         if let Some(&i) = self.pos.get(&id) {
@@ -203,6 +219,15 @@ impl VectorIndex {
         self.len() == 0
     }
 
+    /// Drop `id`'s vector from whichever backend is in use. Returns whether anything was there.
+    pub fn remove(&mut self, id: NodeId) -> bool {
+        match self {
+            VectorIndex::Brute(b) => b.remove(id),
+            #[cfg(feature = "index-hnsw")]
+            VectorIndex::Hnsw(h) => h.remove(id),
+        }
+    }
+
     /// Idempotent upsert. Re-inserting a node id refreshes its vector in place (a re-embed of the
     /// same content yields the same vector, so the HNSW graph stays valid without a relink).
     pub fn upsert(&mut self, id: NodeId, vec: Vec<f32>) {
@@ -213,14 +238,15 @@ impl VectorIndex {
         }
     }
 
-    /// All indexed entries, borrowed — the store's checkpoint persists these raw vectors to redb.
-    /// Borrowing (not cloning) keeps `save()` zero-copy; HNSW keeps the same `Vec<Entry>` as its
-    /// vector store so this stays a borrow in both builds.
-    pub fn entries(&self) -> &[Entry] {
+    /// All *live* indexed entries, borrowed — the store's checkpoint persists these raw vectors
+    /// to redb. An iterator of references rather than a slice, because the HNSW backend has to
+    /// skip forgotten slots (it cannot remove them; see `HnswIndex::deleted`) and a slice cannot
+    /// express that. Still zero-copy: nothing here clones a vector.
+    pub fn entries(&self) -> Box<dyn Iterator<Item = &Entry> + '_> {
         match self {
-            VectorIndex::Brute(b) => b.entries(),
+            VectorIndex::Brute(b) => Box::new(b.entries().iter()),
             #[cfg(feature = "index-hnsw")]
-            VectorIndex::Hnsw(h) => h.entries(),
+            VectorIndex::Hnsw(h) => Box::new(h.entries()),
         }
     }
 
@@ -347,6 +373,13 @@ mod hnsw {
         /// node id == `entries` slot, so `nodes` is parallel to `entries`.
         nodes: Vec<GraphNode>,
         pos: HashMap<NodeId, usize>,
+        /// Slots whose vector has been forgotten. HNSW's neighbour lists reference slots by
+        /// index, so a slot can never be removed without corrupting every link that points past
+        /// it — the graph structure has to stay. What must NOT stay is the data, so `remove`
+        /// zeroes the vector and records the slot here; search skips it and the checkpoint never
+        /// writes it. The slot itself leaks, which costs one `Entry` of zeroes per forgotten
+        /// node until the next full re-index rebuilds the index from redb.
+        deleted: std::collections::HashSet<usize>,
         entry: Option<usize>,
         top_layer: usize,
         rng: u64,
@@ -372,24 +405,43 @@ mod hnsw {
                 entries: Vec::new(),
                 nodes: Vec::new(),
                 pos: HashMap::new(),
+                deleted: std::collections::HashSet::new(),
                 entry: None,
                 top_layer: 0,
             }
         }
 
-        /// Number of indexed vectors.
+        /// Number of *live* indexed vectors — forgotten slots do not count.
         pub fn len(&self) -> usize {
-            self.entries.len()
+            self.entries.len() - self.deleted.len()
         }
 
-        /// True when no vectors have been inserted.
+        /// True when no live vectors remain.
         pub fn is_empty(&self) -> bool {
-            self.entries.is_empty()
+            self.len() == 0
         }
 
-        /// All indexed entries — borrowed for the redb checkpoint path (zero-copy).
-        pub fn entries(&self) -> &[Entry] {
-            &self.entries
+        /// Forget `id`'s vector: zero the data, keep the slot.
+        ///
+        /// See [`HnswIndex::deleted`] for why the slot has to stay. Zeroing is the part that
+        /// makes this an erasure rather than a filter — a soft delete that left the floats in
+        /// place would satisfy search but not the reason anyone asked to delete them.
+        pub fn remove(&mut self, id: NodeId) -> bool {
+            let Some(slot) = self.pos.remove(&id) else { return false };
+            self.entries[slot].vec.iter_mut().for_each(|f| *f = 0.0);
+            self.deleted.insert(slot);
+            true
+        }
+
+        /// Live indexed entries — borrowed for the redb checkpoint path (still zero-copy; an
+        /// iterator of references clones nothing). Forgotten slots are filtered out so a
+        /// checkpoint can never write a row for a node that was deleted.
+        pub fn entries(&self) -> impl Iterator<Item = &Entry> + '_ {
+            self.entries
+                .iter()
+                .enumerate()
+                .filter(|(slot, _)| !self.deleted.contains(slot))
+                .map(|(_, e)| e)
         }
 
         /// One vector by node id — the delta checkpoint's lookup.
@@ -469,8 +521,23 @@ mod hnsw {
         fn rebuild_from_entries(&mut self) {
             let cfg = self.cfg;
             let entries = std::mem::take(&mut self.entries);
+            // Take `deleted` before the reset clears it, and drop those slots instead of carrying
+            // them. `remove` cannot free a slot in place, so it zeroes the vector and records the
+            // slot here; the entry keeps its id. Re-upserting every entry would therefore
+            // *resurrect* every forgotten node as a live entry holding a zeroed vector — back in
+            // `pos`, back in `entries()`, reachable from `search`, and written to `T_VECS` by the
+            // next checkpoint. That defeats `Store::forget` outright, and the trigger is ordinary:
+            // any upsert of an existing id with a changed vector (a re-embed, or a carried vector
+            // from `merge_records`) after a forget.
+            //
+            // A rebuild is the one place a slot *can* be freed, because the index is constructed
+            // from scratch — so this is a compaction, not a filter.
+            let deleted = std::mem::take(&mut self.deleted);
             *self = Self::with_config(cfg);
-            for entry in entries {
+            for (slot, entry) in entries.into_iter().enumerate() {
+                if deleted.contains(&slot) {
+                    continue;
+                }
                 self.upsert(entry.id, entry.vec);
             }
         }
@@ -548,6 +615,10 @@ mod hnsw {
             let width = self.cfg.ef_search.max(k);
             self.search_layer(query, &ep_ids, width, 0)
                 .into_iter()
+                // A forgotten slot keeps its links so the graph stays navigable, but it must
+                // never be *returned*: its vector is zeroed, so it would otherwise surface as a
+                // zero-similarity hit carrying the id of a node that no longer exists.
+                .filter(|c| !self.deleted.contains(&c.id))
                 .take(k)
                 .map(|c| (self.entries[c.id].id, 1.0 - c.dist))
                 .collect()
@@ -612,6 +683,40 @@ mod hnsw {
             assert_eq!(idx.len(), 2, "idempotent: count stays");
             let hit = idx.search(&[0.0, 1.0], 1);
             assert!((hit[0].1 - 1.0).abs() < 1e-6, "replaced vector is in effect");
+        }
+
+        #[test]
+        fn a_rebuild_does_not_resurrect_a_forgotten_vector() {
+            // The hole the original `forget` tests left. They deleted and checkpointed, but never
+            // triggered a rebuild afterwards — and `remove` cannot free a slot, so it zeroes the
+            // vector and marks the slot, leaving the entry (with its id) in `entries`. A rebuild
+            // that re-upserted every entry brought the forgotten id back as a live one.
+            //
+            // The trigger is ordinary, which is what makes it serious: upserting an *existing*
+            // id with a *changed* vector rebuilds the graph (a re-embed, or a carried vector from
+            // `merge_records`). Nothing about it mentions deletion.
+            let mut idx = HnswIndex::new();
+            idx.upsert(1, vec![1.0, 0.0]);
+            idx.upsert(2, vec![0.0, 1.0]);
+            assert!(idx.remove(1));
+            assert_eq!(idx.len(), 1, "the forgotten entry is not live");
+
+            // A re-embed of an unrelated node — this is the rebuild.
+            idx.upsert(2, vec![0.6, 0.8]);
+
+            assert_eq!(idx.len(), 1, "the rebuild resurrected a forgotten entry");
+            assert!(idx.get(1).is_none(), "`get` reaches a forgotten node after a rebuild");
+            assert!(
+                idx.entries().all(|e| e.id != 1),
+                "a checkpoint would write a T_VECS row for a deleted node"
+            );
+            assert!(
+                idx.search(&[1.0, 0.0], 8).iter().all(|(id, _)| *id != 1),
+                "`search` returns a forgotten node after a rebuild"
+            );
+            // The surviving node still works — the rebuild compacted, it did not corrupt.
+            assert!(idx.get(2).is_some());
+            assert_eq!(idx.search(&[0.6, 0.8], 1)[0].0, 2);
         }
 
         // THE gate (PLAN.md §5.3): at the real 256-dim embedding width, HNSW top-1 must agree

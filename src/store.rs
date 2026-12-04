@@ -63,6 +63,14 @@ enum WalRecord {
     Node(Node),
     Edge(Edge),
     Vector(NodeId, Vec<f32>),
+    /// Forget a node: drop it, its vector and its incident edges, durably.
+    ///
+    /// A record rather than an out-of-band operation because deletion has to survive a crash
+    /// exactly as an insert does. Without it, a kill between the memory mutation and the
+    /// checkpoint would replay the *original* upsert on the next open and resurrect what was
+    /// deleted — which is the failure mode `ARCHITECTURE.md` §9.2 warns about, arrived at from
+    /// the other direction.
+    Forget(NodeId),
 }
 
 /// On-disk format of the durable state. Bumped when a stored encoding changes in a way an
@@ -76,6 +84,10 @@ pub const FORMAT_VERSION: u32 = 1;
 const WAL_TAG_NODE: u8 = 0;
 const WAL_TAG_EDGE: u8 = 1;
 const WAL_TAG_VECTOR: u8 = 2;
+/// A tombstone. Appended, never a new tag value reused: an older binary reading a WAL that
+/// contains one returns `None` from the decoder, which the replay counts as an unreadable record
+/// rather than silently ignoring a deletion.
+const WAL_TAG_FORGET: u8 = 3;
 const LEGACY_JSON_FIRST_BYTE: u8 = b'{';
 
 /// Encode one record as `[tag][payload]`.
@@ -95,6 +107,12 @@ fn encode_wal_record(r: &WalRecord) -> Vec<u8> {
         WalRecord::Edge(e) => {
             let mut b = vec![WAL_TAG_EDGE];
             b.extend_from_slice(&serde_json::to_vec(e).expect("serialize wal edge"));
+            b
+        }
+        WalRecord::Forget(id) => {
+            let mut b = Vec::with_capacity(1 + 16);
+            b.push(WAL_TAG_FORGET);
+            b.extend_from_slice(&id.to_le_bytes());
             b
         }
         WalRecord::Vector(id, v) => {
@@ -126,6 +144,12 @@ fn decode_wal_record(payload: &[u8]) -> Option<WalRecord> {
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
             Some(WalRecord::Vector(id, vec))
+        }
+        WAL_TAG_FORGET => {
+            if rest.len() != 16 {
+                return None;
+            }
+            Some(WalRecord::Forget(u128::from_le_bytes(rest.try_into().ok()?)))
         }
         _ => None,
     }
@@ -413,6 +437,14 @@ struct Dirty {
     edges: std::collections::HashSet<usize>,
     vecs: std::collections::HashSet<NodeId>,
     cursors: std::collections::HashSet<String>,
+    /// Nodes (and their vectors) to **remove** from redb at the next checkpoint.
+    ///
+    /// The delta checkpoint only ever inserted, so a node that left memory simply kept its
+    /// durable row and came back on the next rehydrate. These are the tombstones that close
+    /// that hole: `save()` issues real `remove()` calls for them.
+    deleted_nodes: std::collections::HashSet<NodeId>,
+    /// Durable edge keys to remove — incident edges of a forgotten node.
+    deleted_edges: std::collections::HashSet<u128>,
     /// Rewrite everything regardless (`lore index --full`, or a store whose encoding changed).
     all: bool,
 }
@@ -424,6 +456,10 @@ impl Dirty {
             && self.edges.is_empty()
             && self.vecs.is_empty()
             && self.cursors.is_empty()
+            // A checkpoint whose only work is deletion must still run, or the rows it was meant
+            // to remove stay on disk and the deletion silently does not happen.
+            && self.deleted_nodes.is_empty()
+            && self.deleted_edges.is_empty()
     }
     fn clear(&mut self) {
         self.all = false;
@@ -431,6 +467,12 @@ impl Dirty {
         self.edges.clear();
         self.vecs.clear();
         self.cursors.clear();
+        // Must be cleared too. Left behind, `is_empty()` never returns true again, so every
+        // later no-op refresh opens a write transaction and re-issues the same removals — which
+        // would quietly cost the "a refresh that changed nothing is free" property that makes
+        // `lore index` viable from a hook.
+        self.deleted_nodes.clear();
+        self.deleted_edges.clear();
     }
 }
 
@@ -618,6 +660,18 @@ fn apply(graph: &mut MemGraph, index: &mut VectorIndex, dirty: &mut Dirty, rec: 
         WalRecord::Vector(id, v) => {
             dirty.vecs.insert(id);
             index.upsert(id, v);
+        }
+        WalRecord::Forget(id) => {
+            for e in graph.forget_node(id) {
+                dirty.deleted_edges.insert(edge_key(&e));
+            }
+            index.remove(id);
+            dirty.deleted_nodes.insert(id);
+            // Drop it from the write sets too. A node upserted and then forgotten in the same
+            // session is in both, and a checkpoint that inserted before removing would be
+            // writing a row it is about to delete — or worse, in a different order, keeping it.
+            dirty.nodes.remove(&id);
+            dirty.vecs.remove(&id);
         }
     }
 }
@@ -1092,16 +1146,42 @@ impl Store {
             }
             let mut te = wtx.open_table(T_EDGES)?;
             if self.dirty.all {
-                for e in &self.graph.edges {
+                // `live_edges()`, not `edges` — and for the same reason the incremental branch
+                // below filters. `edges` is never compacted, so after a forget it still holds the
+                // dropped entries, and a full rewrite (`lore index --full`) would write every one
+                // of them back. The `deleted_edges` tombstones that removed them belonged to the
+                // session that did the forgetting and were cleared with it, so nothing would take
+                // them out again: the result is a durable `T_EDGES` row naming a node the store
+                // erased. Rehydration hides it — `upsert_edge` refuses an edge whose endpoint is
+                // missing — which is exactly what makes it dangerous, because memory looks right
+                // while the bytes on disk contradict `ARCHITECTURE.md` §9.2.
+                for e in self.graph.live_edges() {
                     te.insert(edge_key(e), serde_json::to_vec(e)?.as_slice())?;
                 }
             } else {
                 for idx in &self.dirty.edges {
                     if let Some(e) = self.graph.edges.get(*idx) {
+                        // An edge is live iff both endpoints are. `edges` is never compacted, so
+                        // a dirty index can still point at one whose node was forgotten after it
+                        // was marked — writing it would restore a reference to erased data.
+                        if self.graph.get(e.from).is_none() || self.graph.get(e.to).is_none() {
+                            continue;
+                        }
                         te.insert(edge_key(e), serde_json::to_vec(e)?.as_slice())?;
                     }
                 }
             }
+            // Tombstones, applied AFTER the inserts in this same transaction: a key that was
+            // both written and forgotten in one session must end up gone, and doing it in the
+            // other order would leave it. One transaction means a crash cannot land the inserts
+            // without the deletions.
+            for id in &self.dirty.deleted_nodes {
+                tn.remove(*id)?;
+            }
+            for key in &self.dirty.deleted_edges {
+                te.remove(*key)?;
+            }
+
             let mut tv = wtx.open_table(T_VECS)?;
             if self.dirty.all {
                 for entry in self.index.entries() {
@@ -1113,6 +1193,12 @@ impl Store {
                         tv.insert(*id, vec_to_bytes(v).as_slice())?;
                     }
                 }
+            }
+            // A forgotten node's vector goes with it, in every backend: the brute-force index
+            // reclaims the slot, HNSW zeroes it and stops returning it, and this removes the
+            // durable copy that would otherwise rebuild it on the next open.
+            for id in &self.dirty.deleted_nodes {
+                tv.remove(*id)?;
             }
             let mut tc = wtx.open_table(T_CURSORS)?;
             if self.dirty.all {
@@ -1455,6 +1541,27 @@ impl Store {
 
         self.commit_mutations(recs)?;
         Ok(stats)
+    }
+
+    /// Forget a node: remove it, its vector and its incident edges, durably.
+    ///
+    /// Returns `false` when the store never had it, so a repeat is a no-op rather than an error.
+    /// Durable on return (the WAL is fsynced, and a replay re-applies the deletion rather than the
+    /// original insert); call [`Store::save`] to remove the redb rows.
+    ///
+    /// **Scope, stated plainly because it is the part people get wrong:** this erases the node
+    /// from *this store*. It does not reach a transcript still on disk, a repo still in git, or a
+    /// bundle someone already holds. A `lore index --full` over an unredacted transcript will
+    /// re-derive what was deleted — so for a secret that slipped past redaction, deleting here is
+    /// necessary and not sufficient: fix the source too. The same honesty the bundle manifest
+    /// carries about exports being copies.
+    pub fn forget(&mut self, id: NodeId) -> anyhow::Result<bool> {
+        self.require_write("forget a node")?;
+        if self.graph.get(id).is_none() {
+            return Ok(false);
+        }
+        self.commit_mutations(vec![WalRecord::Forget(id)])?;
+        Ok(true)
     }
 
     pub fn add_note(&mut self, topic: Option<&str>, text: &str) -> anyhow::Result<NodeId> {

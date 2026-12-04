@@ -1,0 +1,37 @@
+# MCPdef in front of loregraph on your own machine. Your agent talks to MCPdef
+# over stdio, MCPdef starts `lore mcp` and passes on the memory tools listed
+# here, and every call, allowed or refused, goes to a hash-chained ledger.
+#
+# Copy this file into your project, beside .lore, and register MCPdef where you
+# registered `lore mcp`:
+#
+#   claude mcp add loregraph -- mcpdef run --config mcpdef.toml
+#
+# Relative paths are read from the directory the client starts MCPdef in, your
+# project's. What your agents asked, and what MCPdef decided:
+#
+#   mcpdef audit tail --path .mcpdef/audit.log
+#   mcpdef audit verify --path .mcpdef/audit.log
+
+[gateway]
+audit = ".mcpdef/audit.log"
+
+[[server]]
+id        = "loregraph"
+transport = "stdio"
+command   = ["lore", "mcp", "--data-dir", ".lore"]
+# A tool loregraph adds later is refused until it is listed here.
+tools = [
+  "memory.context",
+  "memory.search",
+  "memory.recall_decision",
+  "memory.related",
+  "memory.timeline",
+  "memory.note",            # the one tool that writes, append-only: drop it for an agent that only recalls
+]
+
+# Unset, as here, a tool whose definition changes in a later `lore` is served as
+# it now is. Set a pin store, and each tool is held to the definition MCPdef
+# first saw: one that changes is not served until `mcpdef pin --config
+# mcpdef.toml` approves it.
+# pins = ".mcpdef/pins.toml"

@@ -362,6 +362,180 @@ fn the_context_pack_briefs_a_new_session_then_costs_nothing_to_resume() {
 }
 
 #[test]
+fn an_unchanged_graph_renders_a_byte_identical_pack_and_a_changed_one_does_not() {
+    // The property that makes a brief safe to use as a cached prompt prefix: the pack is a pure
+    // function of the store's contents, so nothing about it moves until the memory does.
+    //
+    // This used to be false in two places, both wall clocks. The header carried
+    // `generated = Utc::now()` rendered to the minute, so the front of the brief — the part a
+    // prefix cache is most sensitive to — flipped at every minute boundary; and the `focus`
+    // section is ranked through `ask::recall`, whose recency term decayed against `now`, so two
+    // near-tied candidates could swap places purely because time passed.
+    //
+    // What this test can and cannot prove, stated plainly so nobody reads more into a pass than
+    // is there. The stamp assertion below is a *proof*: a graph-derived stamp must predate the
+    // mark taken between the two builds, a build-time one cannot. The byte-comparisons are a
+    // regression net, not a proof — they would catch the old header only when two calls
+    // happened to straddle a minute boundary (which is also why the pre-existing determinism
+    // check in the test above was quietly flaky), and they cannot reach the recency drift at
+    // all, since two builds milliseconds apart decay a 30-day half-life by nothing measurable.
+    // The focus clock is closed *structurally* instead: `ask::recall_at` takes it as an
+    // argument, so there is no wall clock left in that path to drift, and
+    // `ask::tests::the_recall_clock_is_a_real_input_so_the_context_pack_can_pin_it` pins that
+    // the argument actually reaches the scoring.
+    //
+    // `focus` is set here deliberately even so: it is what puts the recall-ranked section in
+    // the pack at all, so a future regression there has something to be caught by.
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let path = transcript(work.path(), "session-stable");
+
+    let mut store = Store::open(data.path()).unwrap();
+    store.feed(&ClaudeCode, &path, false, |_| {}).unwrap();
+    store.link_session_lineage().unwrap();
+    store.save().unwrap();
+
+    let req = ContextRequest {
+        focus: Some("durable store".to_string()),
+        budget_tokens: 1500,
+        ..ContextRequest::new()
+    };
+
+    let first = context::build(&store, &req);
+
+    // Everything the graph observed is already in the past: `observed_ms` is ingest time,
+    // stamped when a node became durable, and the ingest above has finished. So a stamp taken
+    // from the graph must sit *below* this mark, while one taken from the wall clock at build
+    // time would sit above it. That makes the next assertion a proof rather than a hope — a
+    // byte-comparison alone would only catch the old header by luck, since a minute-precision
+    // clock agrees with itself for most of every minute.
+    let before_second = chrono::Utc::now().timestamp_millis();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let second = context::build(&store, &req);
+
+    assert!(
+        second.as_of_ms > 0 && second.as_of_ms < before_second,
+        "the stamp comes from the graph ({}), not from the clock at build time ({})",
+        second.as_of_ms,
+        before_second
+    );
+    assert_eq!(first.as_of_ms, second.as_of_ms, "and it does not move while the graph does not");
+    assert_eq!(first.markdown, second.markdown, "the rendered brief must not move on its own");
+    assert_eq!(
+        serde_json::to_string(&first).unwrap(),
+        serde_json::to_string(&second).unwrap(),
+        "the whole pack is a pure function of the store, not only its markdown"
+    );
+    assert!(
+        !first.markdown.contains("generated"),
+        "no wall-clock wording survives in the header:\n{}",
+        first.markdown
+    );
+
+    // The other half of the claim: stability must not be staleness. New memory has to move it,
+    // or a cached prefix would outlive the thing it summarizes.
+    append(
+        &path,
+        &[
+            user_line("should the canvas use cytoscape?", "2026-05-03T10:00:00Z"),
+            assistant_line(
+                "We decided to use Cytoscape for the durable store's canvas renderer.",
+                "2026-05-03T10:01:00Z",
+                "src/ui.rs",
+            ),
+        ],
+    );
+    store.feed(&ClaudeCode, &path, false, |_| {}).unwrap();
+    store.save().unwrap();
+
+    let after = context::build(&store, &req);
+    assert_ne!(first.markdown, after.markdown, "new memory must change the brief");
+    assert!(after.as_of_ms > first.as_of_ms, "and advance the stamp");
+}
+
+#[test]
+fn another_repos_ingest_does_not_move_a_scoped_brief() {
+    // The clock the focus section ranks against must come from *this scope*, not the whole
+    // store. `as_of_ms` and the cursor are scoped, so a store-wide clock would let repo B's
+    // ingest re-rank repo A's focus section — every recency term decays by a new factor, so
+    // near-tied candidates can swap — while repo A's cursor stayed put, and the next delta from
+    // that cursor would answer `up_to_date` about a brief whose bytes had changed.
+    //
+    // **What can and cannot be proven here.** The rendered-brief assertions below are a
+    // regression net, not the proof: `observed_ms` is *ingest* time, so two feeds inside one
+    // test are milliseconds apart, `0.5^(ms/30d)` is indistinguishable from 1, and no ordering
+    // can flip. The drift needs the scopes to be indexed days apart, which a fast test cannot
+    // stage. So the property is pinned on `scope_clock` itself, where it is exact and
+    // deterministic: an out-of-scope ingest must not move it, while the store-wide maximum it
+    // replaced does move. That assertion fails against the old global clock; the brief
+    // comparison alone does not.
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+
+    let a = work.path().join("repo-a.jsonl");
+    append(
+        &a,
+        &[
+            user_line("what storage engine should we use?", "2026-05-02T14:10:00Z"),
+            assistant_line(
+                "We decided to use redb for the durable store.",
+                "2026-05-02T14:11:00Z",
+                "src/store.rs",
+            ),
+        ],
+    );
+
+    let mut store = Store::open(data.path()).unwrap();
+    store.feed(&ClaudeCode, &a, false, |_| {}).unwrap();
+    store.link_session_lineage().unwrap();
+    store.save().unwrap();
+
+    // The fixture's transcripts record `/repo` as their cwd.
+    let scope = Some("/repo".to_string());
+    let req = ContextRequest {
+        scope: scope.clone(),
+        focus: Some("durable store".to_string()),
+        budget_tokens: 1500,
+        ..ContextRequest::new()
+    };
+    let before = context::build(&store, &req);
+    assert!(!before.sections.focus.is_empty(), "the focus section has to be populated");
+    let clock_before = lore::context::scope_clock(&store, scope.as_deref());
+    let global_before = store.graph.nodes.values().map(|n| n.observed_ms()).max().unwrap_or(0);
+
+    // A *different* repo gains memory. Nothing this brief can show has changed.
+    let b = work.path().join("repo-b.jsonl");
+    append(
+        &b,
+        &[format!(
+            r#"{{"type":"user","timestamp":"2026-05-04T09:00:00Z","cwd":"/elsewhere","version":"2.1.195","message":{{"role":"user","content":"unrelated question about billing"}}}}"#
+        )],
+    );
+    store.feed(&ClaudeCode, &b, false, |_| {}).unwrap();
+    store.link_session_lineage().unwrap();
+    store.save().unwrap();
+
+    // The proof: the scoped clock is unmoved, the store-wide one is not.
+    let clock_after = lore::context::scope_clock(&store, scope.as_deref());
+    let global_after = store.graph.nodes.values().map(|n| n.observed_ms()).max().unwrap_or(0);
+    assert_eq!(
+        clock_before, clock_after,
+        "an out-of-scope ingest must not advance this scope's clock"
+    );
+    assert!(
+        global_after > global_before,
+        "the fixture has to actually add newer memory, or this proves nothing \
+         (store-wide max {global_before} -> {global_after})"
+    );
+
+    // The regression net.
+    let after = context::build(&store, &req);
+    assert_eq!(before.as_of_ms, after.as_of_ms, "nor advance this scope's stamp");
+    assert_eq!(before.cursor, after.cursor, "nor its cursor");
+    assert_eq!(before.markdown, after.markdown, "nor re-rank what the brief renders");
+}
+
+#[test]
 fn a_small_budget_reports_what_it_dropped_instead_of_truncating_silently() {
     let work = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();

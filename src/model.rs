@@ -46,6 +46,27 @@ pub enum NodeKind {
 }
 
 impl NodeKind {
+    /// Every variant, so callers can iterate the set without a second `match` that drifts.
+    ///
+    /// Held honest by `tests::all_kinds_really_is_all`, which matches exhaustively — adding a
+    /// variant without adding it here does not compile.
+    pub const ALL: [NodeKind; 19] = {
+        use NodeKind::*;
+        [
+            Session, Turn, Decision, Implementation, Pattern, DebtSignal, Repo, Module, File,
+            Symbol, Manifest, Package, Commit, Framework, Tooling, DataSource, DesignDoc, Concept,
+            Person,
+        ]
+    };
+
+    /// The inverse of [`NodeKind::tag`].
+    ///
+    /// Defined *through* `tag()` rather than as a second match, so the two cannot disagree: a
+    /// renamed tag renames both directions at once.
+    pub fn from_tag(s: &str) -> Option<NodeKind> {
+        NodeKind::ALL.into_iter().find(|k| k.tag() == s)
+    }
+
     /// Stable lowercase tag used in URLs / filters / the wire JSON.
     pub fn tag(self) -> &'static str {
         use NodeKind::*;
@@ -355,6 +376,31 @@ pub struct CanonicalSession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn all_kinds_really_is_all_and_tags_round_trip() {
+        // The exhaustive match is the point: adding a `NodeKind` variant will not compile until it
+        // is added to `ALL` too, so the constant cannot silently fall behind the enum.
+        for kind in NodeKind::ALL {
+            use NodeKind::*;
+            match kind {
+                Session | Turn | Decision | Implementation | Pattern | DebtSignal | Repo | Module
+                | File | Symbol | Manifest | Package | Commit | Framework | Tooling | DataSource
+                | DesignDoc | Concept | Person => {}
+            }
+            assert_eq!(NodeKind::from_tag(kind.tag()), Some(kind), "{kind:?} did not round-trip");
+        }
+
+        // No duplicates — two variants sharing a tag would make `from_tag` silently pick one.
+        let mut tags: Vec<&str> = NodeKind::ALL.iter().map(|k| k.tag()).collect();
+        tags.sort_unstable();
+        let unique = tags.len();
+        tags.dedup();
+        assert_eq!(tags.len(), unique, "two kinds share a tag");
+
+        assert_eq!(NodeKind::from_tag("not-a-kind"), None);
+    }
+
+
     use super::*;
 
     #[test]

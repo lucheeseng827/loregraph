@@ -7,11 +7,13 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 
 use lore::ingest::{self, SessionSource};
+use lore::outln;
 use lore::store::Store;
 
 /// `lore intent <...>` — the routing surface (PLAN.md §5.4 J2/J3).
@@ -110,6 +112,14 @@ enum Cmd {
     Serve {
         #[arg(long, default_value = "127.0.0.1:7700")]
         addr: String,
+        /// Allow binding a non-loopback address.
+        ///
+        /// Required because these routes have **no authentication**: off loopback they publish
+        /// every decision and every hand-written note to whoever can reach the port. Prefer
+        /// `lore daemon`, whose Unix socket is owner-only and is an authorization boundary the
+        /// kernel enforces.
+        #[arg(long)]
+        expose: bool,
         #[arg(long, default_value = ".lore")]
         data_dir: PathBuf,
     },
@@ -154,6 +164,52 @@ enum Cmd {
         #[arg(long)]
         intent: Option<String>,
     },
+    /// Remove a memory from the graph — permanently, including its vector and its edges.
+    ///
+    /// The escape hatch for a secret that slipped past redaction, and the primitive retention
+    /// policies are built on. Find an id with `lore ask --json` or the canvas.
+    Forget {
+        /// Node id, as `lore ask --json` prints it.
+        id: String,
+        /// Show what would be removed and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm the deletion. Required for every run that is not `--dry-run`.
+        #[arg(long, short = 'y')]
+        yes: bool,
+        #[arg(long, default_value = ".lore")]
+        data_dir: PathBuf,
+    },
+    /// Delete memory past a retention limit — the scheduled form of `lore forget`.
+    ///
+    /// "Older than N days" is ambiguous, so `--clock` says which age is meant: `held` is how long
+    /// this store has had the data (what a retention clause usually means), `content` is how old
+    /// the thing it describes is. They disagree whenever an old transcript is indexed late.
+    Retention {
+        /// Anything older than this many days is removed.
+        #[arg(long)]
+        max_age_days: i64,
+        /// Which age to measure: `held` (default) or `content`.
+        #[arg(long, default_value = "held")]
+        clock: String,
+        /// Restrict to these node kinds (repeatable). Default: every kind.
+        #[arg(long = "kind")]
+        kinds: Vec<String>,
+        /// Also remove hand-written notes. Off by default — nothing can rebuild them.
+        #[arg(long)]
+        include_notes: bool,
+        /// Treat nodes with no usable timestamp as expired. Off by default.
+        #[arg(long)]
+        sweep_undated: bool,
+        /// Show what would be removed and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm the deletion. Required for every run that is not `--dry-run`.
+        #[arg(long, short = 'y')]
+        yes: bool,
+        #[arg(long, default_value = ".lore")]
+        data_dir: PathBuf,
+    },
     /// Write the memory graph to one portable file, to hand to someone else or to another
     /// machine of your own.
     Export {
@@ -174,8 +230,54 @@ enum Cmd {
         /// "platform team, 2026-Q3"). Never inferred.
         #[arg(long)]
         source: Option<String>,
+        /// Only memory **ingested** on or after this date (`YYYY-MM-DD`, UTC) — a question about
+        /// this store's records.
+        #[arg(long)]
+        since: Option<String>,
+        /// Only memory ingested on or before this date (`YYYY-MM-DD`, UTC). Inclusive of the day.
+        #[arg(long)]
+        until: Option<String>,
+        /// Only memory about work done at or after this git tag/branch/commit — a question about
+        /// *the work*, so it measures content time, not when we learned it.
+        ///
+        /// This is how "the decisions behind release 4.2" is actually asked. Cannot be combined with
+        /// **either** date bound: they measure different clocks, and one window on two clocks is not
+        /// a window. Conflicting with only `--since` would let `--since D --until-tag T` parse, and
+        /// the date would then be dropped in silence for a bundle wider than the one asked for.
+        #[arg(long, conflicts_with_all = ["since", "until"])]
+        since_tag: Option<String>,
+        /// Only memory about work done at or before this git tag/branch/commit.
+        #[arg(long, conflicts_with_all = ["since", "until"])]
+        until_tag: Option<String>,
+        /// The repo whose tags `--since-tag`/`--until-tag` name. Defaults to the working directory.
+        #[arg(long)]
+        repo: Option<PathBuf>,
         #[arg(long, default_value = ".lore")]
         data_dir: PathBuf,
+    },
+    /// Run the local daemon: one process owns the data dir, and clients are thin.
+    ///
+    /// Listens on a Unix socket inside the data dir, owner-only. Not a network service — there is
+    /// no address for one to reach.
+    Daemon {
+        /// Also honour mutating requests (notes). Off by default: a daemon serving recall to a
+        /// swarm of agents should not be talkable into changing the graph.
+        ///
+        /// Note the trade — a writable daemon holds redb's exclusive lock for its life, so
+        /// `lore index` cannot run against the same data dir while it is up. A read-only daemon
+        /// holds no lock and composes with an external writer.
+        #[arg(long)]
+        allow_write: bool,
+        #[arg(long, default_value = ".lore")]
+        data_dir: PathBuf,
+    },
+    /// Sign a bundle, or check a signature someone else made.
+    ///
+    /// The verifier needs no network and no key of ours — an artifact only we can check is not
+    /// evidence. Exit 0 verified, 1 refused, 2 could not check.
+    Attest {
+        #[command(subcommand)]
+        cmd: AttestCmd,
     },
     /// Merge a bundle someone sent you into this graph.
     ///
@@ -261,7 +363,40 @@ enum Cmd {
     Version,
 }
 
-fn main() -> anyhow::Result<()> {
+/// Dispatch (in [`run`]), then settle up with stdout.
+///
+/// The dispatch is split out so that a reader that walked away — `lore intent status | head -3`, a
+/// `less` quit early — ends the process the way `head` itself does: **exit 0, no output on
+/// stderr**. Rust ignores `SIGPIPE`, so without this the first write past the closed pipe
+/// panics with a backtrace that reads like a crash in loregraph. See [`lore::out`] for why
+/// the write error is handled here rather than by restoring the signal (a `libc` dep the
+/// zero-C default build does not take).
+fn main() -> ExitCode {
+    let result = run();
+    lore::out::flush();
+
+    if let Err(e) = result {
+        // `lore export`'s bundle goes straight to a `BufWriter`, not through `lore::out`, so
+        // its EPIPE arrives here as an ordinary error. Same reader, same clean exit.
+        if lore::out::is_broken_pipe(e.as_ref()) {
+            return ExitCode::SUCCESS;
+        }
+        // What `fn main() -> anyhow::Result<()>` printed before, kept verbatim.
+        eprintln!("Error: {e:?}");
+        return ExitCode::FAILURE;
+    }
+
+    // A closed pipe is not a failure; any other stdout error (already reported) is.
+    if lore::out::failed() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// Parse the CLI and run the chosen subcommand. Errors go to [`main`], which decides what
+/// they mean for the exit code.
+fn run() -> anyhow::Result<()> {
     match Cli::parse().cmd {
         Cmd::Index {
             sessions,
@@ -271,14 +406,56 @@ fn main() -> anyhow::Result<()> {
             dry_run,
             full,
         } => cmd_index(sessions, &repo, &source, &data_dir, dry_run, full),
-        Cmd::Serve { addr, data_dir } => cmd_serve(&addr, &data_dir),
+        Cmd::Serve { addr, expose, data_dir } => cmd_serve(&addr, expose, &data_dir),
         Cmd::Ask { query, data_dir, k, json, intent } => {
             cmd_ask(&query, &data_dir, k, json, intent.as_deref())
         }
         Cmd::Intent { cmd } => cmd_intent(cmd),
-        Cmd::Export { out, scope, with_vectors, source, data_dir } => {
-            cmd_export(out.as_deref(), &scope, with_vectors, source, &data_dir)
-        }
+        Cmd::Forget { id, dry_run, yes, data_dir } => cmd_forget(&id, dry_run, yes, &data_dir),
+        Cmd::Retention {
+            max_age_days,
+            clock,
+            kinds,
+            include_notes,
+            sweep_undated,
+            dry_run,
+            yes,
+            data_dir,
+        } => cmd_retention(
+            max_age_days,
+            &clock,
+            &kinds,
+            include_notes,
+            sweep_undated,
+            dry_run,
+            yes,
+            &data_dir,
+        ),
+        Cmd::Export {
+            out,
+            scope,
+            with_vectors,
+            source,
+            since,
+            until,
+            since_tag,
+            until_tag,
+            repo,
+            data_dir,
+        } => cmd_export(
+            out.as_deref(),
+            &scope,
+            with_vectors,
+            source,
+            since.as_deref(),
+            until.as_deref(),
+            since_tag.as_deref(),
+            until_tag.as_deref(),
+            repo.as_deref(),
+            &data_dir,
+        ),
+        Cmd::Attest { cmd } => cmd_attest(cmd),
+        Cmd::Daemon { allow_write, data_dir } => cmd_daemon(allow_write, &data_dir),
         Cmd::Import { file, dry_run, graph_only, data_dir } => {
             cmd_import(file.as_deref(), dry_run, graph_only, &data_dir)
         }
@@ -294,7 +471,7 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::Doctor { source } => cmd_doctor(source.as_deref()),
         Cmd::Version => {
-            println!("lore {}", lore::version());
+            outln!("lore {}", lore::version());
             Ok(())
         }
     }
@@ -429,12 +606,12 @@ fn repo_contexts(repos: &[PathBuf], report: bool) -> anyhow::Result<Vec<RepoCtx>
         let timeline = lore::git::timeline(r, 1000);
         if report {
             match timeline.as_ref().and_then(|t| t.head_short().map(|h| (t, h))) {
-                Some((t, head)) => println!(
+                Some((t, head)) => outln!(
                     "repo {} at HEAD {head}: {} commit(s) for provenance anchoring",
                     r.display(),
                     t.commits.len()
                 ),
-                None => println!(
+                None => outln!(
                     "repo {}: no commit timeline — sessions under it stay unanchored",
                     r.display()
                 ),
@@ -483,7 +660,7 @@ fn cmd_index(
     let mut tailed = 0usize;
     for connector in &connectors {
         let files = resolve_sessions(connector.as_ref(), sessions.clone())?;
-        println!("source {}: {} transcript file(s)", connector.id(), files.len());
+        outln!("source {}: {} transcript file(s)", connector.id(), files.len());
         for f in &files {
             if dry_run {
                 // A dry run must not move any cursor, so it reads rather than feeds.
@@ -518,34 +695,34 @@ fn cmd_index(
             }
         }
     }
-    println!(
+    outln!(
         "ingested {sessions_ok} session(s), {turns_total} turn(s) \
          ({tailed} tailed, {skipped} unchanged and skipped)"
     );
 
     for rc in &repo_ctxs {
         if dry_run {
-            println!("(dry-run) would crunch repo {}", rc.path.display());
+            outln!("(dry-run) would crunch repo {}", rc.path.display());
         } else {
             store.ingest_repo(&rc.path)?;
-            println!("crunched repo {}", rc.path.display());
+            outln!("crunched repo {}", rc.path.display());
         }
     }
 
     if dry_run {
-        println!("(dry-run: nothing written)");
+        outln!("(dry-run: nothing written)");
     } else {
         // Drift detection: link explicitly-superseded decisions (R4) over the full graph.
         let superseded = store.detect_supersessions()?;
         if superseded > 0 {
-            println!("supersedes: linked {superseded} superseded decision(s)");
+            outln!("supersedes: linked {superseded} superseded decision(s)");
         }
         // Session lineage: chain each session to the one it follows in the same repo, so a
         // resuming agent has a thread to pull rather than a pile of islands.
         store.link_session_lineage()?;
         let index_backend = store.index.backend();
         store.save()?;
-        println!(
+        outln!(
             "graph: {} nodes, {} edges, {} embeddings ({}) → {}",
             store.graph.node_count(),
             store.graph.edge_count(),
@@ -574,7 +751,34 @@ fn open_for_read(data_dir: &Path) -> anyhow::Result<Store> {
 }
 
 /// Load the graph and start the axum HTTP canvas + API on `addr`.
-fn cmd_serve(addr: &str, data_dir: &Path) -> anyhow::Result<()> {
+/// `lore daemon` — one process owns the data dir.
+#[cfg(unix)]
+fn cmd_daemon(allow_write: bool, data_dir: &Path) -> anyhow::Result<()> {
+    use lore::daemon::{socket_path, Config};
+    lore::init_tracing();
+    let cfg = if allow_write { Config::writable(data_dir) } else { Config::read_only(data_dir) };
+    eprintln!("listening on {} (owner-only)", socket_path(data_dir).display());
+    if allow_write {
+        // The trade an operator has to know about before they hit it, not after.
+        eprintln!(
+            "  --allow-write holds redb's exclusive lock, so `lore index` cannot run against
+        this data dir until this exits. Without it, a daemon holds no lock and an
+        external writer can index alongside."
+        );
+    }
+    lore::daemon::serve(cfg)
+}
+
+#[cfg(not(unix))]
+fn cmd_daemon(_allow_write: bool, _data_dir: &Path) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "the daemon needs a Unix socket, which this platform does not have. The authorization \
+         model is the socket's owner-only mode; a TCP port would not be the same thing, so there \
+         is no fallback rather than a weaker one."
+    )
+}
+
+fn cmd_serve(addr: &str, expose: bool, data_dir: &Path) -> anyhow::Result<()> {
     lore::init_tracing();
     let store = open_for_read(data_dir)?;
     if store.graph.node_count() == 0 {
@@ -583,6 +787,22 @@ fn cmd_serve(addr: &str, data_dir: &Path) -> anyhow::Result<()> {
     let addr: SocketAddr = addr
         .parse()
         .with_context(|| format!("invalid --addr {addr:?}"))?;
+
+    // The API is unauthenticated by design — it is a local canvas, not a service. Binding it off
+    // loopback therefore publishes the whole graph, including hand-written notes, to anyone who can
+    // reach the port. That has to be a deliberate act, not a typo in an address.
+    if !addr.ip().is_loopback() && !expose {
+        anyhow::bail!(
+            "{addr} is not a loopback address, and these routes have no authentication — binding \
+             there publishes every decision and every hand-written note to anyone who can reach \
+             the port. Re-run with --expose if that is genuinely what you want, or use \
+             `lore daemon`, whose Unix socket is owner-only."
+        );
+    }
+    if expose && !addr.ip().is_loopback() {
+        eprintln!("WARNING: serving an unauthenticated graph on {addr}. Anyone who can reach this
+         port can read every decision and every note in it.");
+    }
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(lore::api::serve(addr, store))
 }
@@ -600,6 +820,17 @@ fn cmd_ask(
 ) -> anyhow::Result<()> {
     use lore::intent::{RetrievalPlan, Router};
 
+    // If a daemon owns this data dir, ask it. Not for freshness — `open_for_read` drops its redb
+    // handle and reloads a stale snapshot, so a direct read is already current — but because the
+    // daemon may hold the write lock, in which case opening the store here would fail outright.
+    //
+    // Silent, and a fallback rather than a requirement: no daemon, a stale socket from one that was
+    // killed, or a daemon that refuses, and this opens the store itself. A memory tool that stops
+    // working because a helper process is not running would be a worse tool.
+    if let Some(result) = ask_via_daemon(data_dir, query, k) {
+        return print_recall(&result, json, None);
+    }
+
     let store = open_for_read(data_dir)?;
     let plan = match intent {
         Some(tag) => RetrievalPlan::for_intent(parse_intent(tag)?),
@@ -611,32 +842,84 @@ fn cmd_ask(
         None => RetrievalPlan::baseline(),
     };
     let result = lore::ask::recall_with_plan(&store, query, k, &plan);
+    print_recall(&serde_json::to_value(&result)?, json, Some(plan.confidence))
+}
+
+/// Ask a running daemon, or `None` if there is not one (or it would not answer).
+#[cfg(unix)]
+fn ask_via_daemon(data_dir: &Path, query: &str, k: usize) -> Option<serde_json::Value> {
+    use lore::daemon::{Client, Request, Response};
+    let mut client = Client::connect(data_dir)?;
+    match client.send(&Request::Ask { query: query.to_string(), k }).ok()? {
+        Response::Ask(v) => Some(v),
+        // A refusal here means a daemon is up but will not serve recall, which is unusual enough to
+        // be worth a word rather than a silent fallback that hides a misconfigured daemon.
+        Response::Refused { why, .. } => {
+            eprintln!("note: the daemon refused ({why}); reading the store directly");
+            None
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(unix))]
+fn ask_via_daemon(_d: &Path, _q: &str, _k: usize) -> Option<serde_json::Value> {
+    None
+}
+
+/// Render a recall result — from the local path or from the daemon, which returns the same shape.
+///
+/// Takes JSON rather than the typed struct so both callers share one renderer; see
+/// `daemon::Response::Ask` on why that type does not cross the wire.
+fn print_recall(
+    result: &serde_json::Value,
+    json: bool,
+    confidence: Option<f32>,
+) -> anyhow::Result<()> {
     if json {
         // Machine-readable: the whole RecallResult (query, degraded, ranked evidence +
         // provenance). stdout only, so it pipes cleanly.
-        println!("{}", serde_json::to_string_pretty(&result)?);
+        outln!("{}", serde_json::to_string_pretty(result)?);
         return Ok(());
     }
-    if result.degraded {
+    let query = result["query"].as_str().unwrap_or_default();
+    if result["degraded"].as_bool().unwrap_or(false) {
         eprintln!("(no semantic index — lexical fallback; set LORE_EMBED_BACKEND=static + LORE_EMBED_MODEL for real embeddings)");
     }
-    if let (Some(i), Some(by)) = (&result.intent, &result.routed_by) {
-        eprintln!("(ranked for intent `{i}` — routed by {by}, confidence {:.2})", plan.confidence);
+    if let (Some(i), Some(by)) = (result["intent"].as_str(), result["routed_by"].as_str()) {
+        match confidence {
+            Some(c) => eprintln!("(ranked for intent `{i}` — routed by {by}, confidence {c:.2})"),
+            None => eprintln!("(ranked for intent `{i}` — routed by {by})"),
+        }
     }
-    if result.results.is_empty() {
-        println!("nothing recalled for: {query}");
+    let empty = Vec::new();
+    let results = result["results"].as_array().unwrap_or(&empty);
+    if results.is_empty() {
+        outln!("nothing recalled for: {query}");
         return Ok(());
     }
-    println!("recalled {} memor(ies) for: {query}\n", result.results.len());
-    for (i, e) in result.results.iter().enumerate() {
-        println!("{}. [{}] {} (score {:.3}, via {})", i + 1, e.kind, e.label, e.score, e.why);
-        if !e.snippet.is_empty() && e.snippet != e.label {
-            println!("   {}", e.snippet);
+    outln!("recalled {} memor(ies) for: {query}\n", results.len());
+    for (i, e) in results.iter().enumerate() {
+        outln!(
+            "{}. [{}] {} (score {:.3}, via {})",
+            i + 1,
+            e["kind"].as_str().unwrap_or("?"),
+            e["label"].as_str().unwrap_or(""),
+            e["score"].as_f64().unwrap_or(0.0),
+            e["why"].as_str().unwrap_or("?")
+        );
+        let snippet = e["snippet"].as_str().unwrap_or("");
+        if !snippet.is_empty() && Some(snippet) != e["label"].as_str() {
+            outln!("   {snippet}");
         }
-        if let Some(p) = &e.provenance {
-            let sid = p.native_session_id.as_deref().unwrap_or("—");
-            let commit = p.commit.as_deref().unwrap_or("—");
-            println!("   ↳ source {} · session {} · commit {} · conf {:.2}", p.source_tool, sid, commit, p.confidence);
+        if let Some(p) = e["provenance"].as_object() {
+            outln!(
+                "   ↳ source {} · session {} · commit {} · conf {:.2}",
+                p.get("source_tool").and_then(|v| v.as_str()).unwrap_or("—"),
+                p.get("native_session_id").and_then(|v| v.as_str()).unwrap_or("—"),
+                p.get("commit").and_then(|v| v.as_str()).unwrap_or("—"),
+                p.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.0)
+            );
         }
     }
     Ok(())
@@ -660,8 +943,8 @@ fn cmd_context(
     };
     let pack = lore::context::build(&store, &req);
     match format {
-        "json" => println!("{}", serde_json::to_string_pretty(&pack)?),
-        "md" | "markdown" => print!("{}", pack.markdown),
+        "json" => outln!("{}", serde_json::to_string_pretty(&pack)?),
+        "md" | "markdown" => lore::out::write_str(&pack.markdown),
         other => anyhow::bail!("unknown --format {other:?} (known: md, json)"),
     }
     Ok(())
@@ -710,7 +993,7 @@ fn cmd_watch(
     )?;
     let repo_ctxs = repo_contexts(repos, false)?;
     let period = std::time::Duration::from_secs(interval.max(1));
-    println!(
+    outln!(
         "watching {} source(s) and {} repo(s) every {}s → {} (ctrl-c to stop)",
         connectors.len(),
         repo_ctxs.len(),
@@ -793,7 +1076,7 @@ fn watch_tick(
         store.detect_supersessions()?;
         store.link_session_lineage()?;
         store.save()?;
-        println!(
+        outln!(
             "+{turns} turn(s) from {ingested} session(s), {crunched} repo crunch(es), \
              {drained} inbox record(s) → saved"
         );
@@ -925,9 +1208,9 @@ fn cmd_install_hooks(
     let post_commit_body = format!("#!/bin/sh\n# installed by `lore install-hooks`\n{command}\n");
 
     if print {
-        println!("would write {} :\n{}", settings.display(), merged.as_deref().unwrap_or("(already installed)"));
+        outln!("would write {} :\n{}", settings.display(), merged.as_deref().unwrap_or("(already installed)"));
         if git {
-            println!("would write {} :\n{post_commit_body}", post_commit.display());
+            outln!("would write {} :\n{post_commit_body}", post_commit.display());
         }
         return Ok(());
     }
@@ -935,9 +1218,9 @@ fn cmd_install_hooks(
     match merged {
         Some(text) => {
             write_atomic(&settings, &text)?;
-            println!("SessionEnd hook installed → {}", settings.display());
+            outln!("SessionEnd hook installed → {}", settings.display());
         }
-        None => println!("SessionEnd hook already present in {}", settings.display()),
+        None => outln!("SessionEnd hook already present in {}", settings.display()),
     }
 
     if git {
@@ -948,9 +1231,9 @@ fn cmd_install_hooks(
             // Someone else's hook is not ours to rewrite. Say what to add and where.
             let body = std::fs::read_to_string(&post_commit).unwrap_or_default();
             if body.contains(&command) {
-                println!("post-commit hook already runs lore → {}", post_commit.display());
+                outln!("post-commit hook already runs lore → {}", post_commit.display());
             } else {
-                println!(
+                outln!(
                     "{} already exists — add this line to it yourself:\n  {command}",
                     post_commit.display()
                 );
@@ -962,12 +1245,12 @@ fn cmd_install_hooks(
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&post_commit, std::fs::Permissions::from_mode(0o755))?;
             }
-            println!("post-commit hook installed → {}", post_commit.display());
+            outln!("post-commit hook installed → {}", post_commit.display());
         }
     }
 
-    println!("\nmemory now refreshes on session end{}. Read it back with:", if git { " and on commit" } else { "" });
-    println!("  lore context --repo {}", repo.display());
+    outln!("\nmemory now refreshes on session end{}. Read it back with:", if git { " and on commit" } else { "" });
+    outln!("  lore context --repo {}", repo.display());
     Ok(())
 }
 
@@ -989,19 +1272,19 @@ fn cmd_doctor(source: Option<&str>) -> anyhow::Result<()> {
         match connector.discover() {
             Ok(files) => {
                 total += files.len();
-                println!(
+                outln!(
                     "connector `{}`: discovered {} transcript file(s)",
                     connector.id(),
                     files.len()
                 );
                 for f in files.iter().take(10) {
-                    println!("  {}", f.display());
+                    outln!("  {}", f.display());
                 }
                 if files.len() > 10 {
-                    println!("  … and {} more", files.len() - 10);
+                    outln!("  … and {} more", files.len() - 10);
                 }
                 if files.is_empty() {
-                    println!("  (none found — is the agent installed, and have you run a session?)");
+                    outln!("  (none found — is the agent installed, and have you run a session?)");
                 }
             }
             Err(e) => {
@@ -1020,7 +1303,7 @@ fn cmd_doctor(source: Option<&str>) -> anyhow::Result<()> {
     // Keyed on sweep mode, not connector count, so this still prints if the registry ever
     // ships a single connector.
     if total == 0 && source.is_none() {
-        println!(
+        outln!(
             "\nNo transcripts from any connector. loregraph reads what your agents already \
              write to disk — run a session in Claude Code, Codex, or aider first."
         );
@@ -1065,20 +1348,426 @@ fn parse_intent(tag: &str) -> anyhow::Result<lore::intent::Intent> {
     })
 }
 
+/// `lore forget` — remove a memory permanently.
+/// `lore retention` — the scheduled form of `lore forget`.
+///
+/// Prints the policy it is about to apply, including **which clock**, because "older than N days"
+/// is two different rules and an operator running this from cron should be able to see which one
+/// they configured without reading the source.
+#[allow(clippy::too_many_arguments)]
+fn cmd_retention(
+    max_age_days: i64,
+    clock: &str,
+    kinds: &[String],
+    include_notes: bool,
+    sweep_undated: bool,
+    dry_run: bool,
+    yes: bool,
+    data_dir: &Path,
+) -> anyhow::Result<()> {
+    use lore::retention::{plan, sweep, Clock, Policy, Spared, Undated, DAY_MS};
+
+    if max_age_days < 0 {
+        anyhow::bail!("--max-age-days must not be negative");
+    }
+    let clock = match clock {
+        "held" => Clock::Held,
+        "content" => Clock::Content,
+        other => anyhow::bail!("--clock must be `held` or `content`, got `{other}`"),
+    };
+    let mut selected = std::collections::HashSet::new();
+    for tag in kinds {
+        let kind = lore::model::NodeKind::from_tag(tag).ok_or_else(|| {
+            let all: Vec<&str> = lore::model::NodeKind::ALL.iter().map(|k| k.tag()).collect();
+            anyhow::anyhow!("`{tag}` is not a node kind — one of: {}", all.join(", "))
+        })?;
+        selected.insert(kind);
+    }
+
+    let policy = Policy {
+        max_age_ms: max_age_days.saturating_mul(DAY_MS),
+        clock,
+        kinds: selected,
+        include_manual_notes: include_notes,
+        undated: if sweep_undated { Undated::Sweep } else { Undated::Keep },
+    };
+
+    // Read-only for a dry run, so inspecting costs nobody the write lock.
+    let mut store = if dry_run { open_for_read(data_dir)? } else { Store::open_auto(data_dir)? };
+    // One clock reading for the plan and the sweep, so the dry run and what follows it are judged
+    // against the same instant rather than two a few milliseconds apart.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(i64::MAX);
+    let p = plan(&store, &policy, now);
+
+    outln!(
+        "policy: older than {max_age_days} day(s) by {} time{}{}{}",
+        match clock {
+            Clock::Held => "ingest",
+            Clock::Content => "content",
+        },
+        if kinds.is_empty() { String::new() } else { format!(", kinds: {}", kinds.join(",")) },
+        if include_notes { ", including hand-written notes" } else { "" },
+        if sweep_undated { ", sweeping undated nodes" } else { "" },
+    );
+    if p.is_empty() {
+        outln!("nothing is past the limit in {}", data_dir.display());
+    } else {
+        outln!("{} node(s) past the limit:", p.expired.len());
+        for e in p.expired.iter().take(20) {
+            match e.age_ms {
+                Some(age) => outln!(
+                    "  {:?}  {}  ({} day(s) old)",
+                    e.kind,
+                    e.label,
+                    age / DAY_MS
+                ),
+                None => outln!("  {:?}  {}  (no usable timestamp)", e.kind, e.label),
+            }
+        }
+        if p.expired.len() > 20 {
+            outln!("  … and {} more", p.expired.len() - 20);
+        }
+    }
+
+    let notes = p.spared_count(Spared::ManualNote);
+    if notes > 0 {
+        outln!(
+            "
+  {notes} hand-written note(s) were SPARED. Nothing can rebuild those — no re-index,
+        no transcript — so they need --include-notes to be swept."
+        );
+    }
+    let undated = p.spared_count(Spared::Undated);
+    if undated > 0 {
+        outln!(
+            "
+  {undated} node(s) have no usable timestamp and were SPARED. Their age cannot be
+        known, so they are kept rather than deleted on a guess; --sweep-undated treats
+        them as expired."
+        );
+    }
+
+    if dry_run {
+        outln!("
+--dry-run: nothing was written.");
+        return Ok(());
+    }
+    if p.is_empty() {
+        return Ok(());
+    }
+    if !yes {
+        anyhow::bail!(
+            "refusing to delete without confirmation — re-run with --yes (or --dry-run to look first)"
+        );
+    }
+
+    let report = sweep(&mut store, &policy, now)?;
+    outln!(
+        "
+removed {} node(s), and checkpointed into {}",
+        report.removed_count(),
+        data_dir.display()
+    );
+    // The limit C2 states, repeated where an operator meets it rather than left to be inferred.
+    outln!(
+        "  NOTE: this governs THIS store. A bundle already exported is a copy and is not
+        reached — deletion governs the system of record, exports are governed by
+        whoever holds them."
+    );
+    Ok(())
+}
+
+fn cmd_forget(id: &str, dry_run: bool, yes: bool, data_dir: &Path) -> anyhow::Result<()> {
+    let id: lore::model::NodeId = id
+        .trim()
+        .parse()
+        .with_context(|| format!("`{id}` is not a node id — `lore ask --json` prints them"))?;
+
+    // Read-only for a dry run, so inspecting costs nobody the write lock.
+    let mut store = if dry_run { open_for_read(data_dir)? } else { Store::open_auto(data_dir)? };
+    let Some(node) = store.graph.get(id).cloned() else {
+        outln!("nothing to forget: no node {id} in {}", data_dir.display());
+        return Ok(());
+    };
+
+    let degree = store.graph.degree(id);
+    outln!("{:?}  {}", node.kind, node.label);
+    if !node.summary.is_empty() {
+        outln!("  {}", node.summary);
+    }
+    if let Some(p) = &node.provenance {
+        outln!(
+            "  ↳ source {} · session {} · extractor {}",
+            p.source_tool,
+            p.native_session_id.as_deref().unwrap_or("—"),
+            p.extractor
+        );
+    }
+    outln!("  {degree} incident edge(s){}", if store.index.get(id).is_some() { ", 1 vector" } else { "" });
+
+    if lore::store::is_manual_note(&node) {
+        outln!("
+  NOTE: this is a hand-written note. Nothing can rebuild it — no re-index, no");
+        outln!("        transcript. Once forgotten it is gone unless you hold a bundle export.");
+    } else {
+        outln!("
+  This node is DERIVED. `lore index --full` over the same transcript or repo");
+        outln!("        will re-create it. If you are removing a leaked secret, fix the source");
+        outln!("        too — deleting here is necessary and not sufficient.");
+    }
+
+    if dry_run {
+        outln!("
+--dry-run: nothing was written.");
+        return Ok(());
+    }
+    if !yes {
+        anyhow::bail!(
+            "refusing to delete without confirmation — re-run with --yes (or --dry-run to look first)"
+        );
+    }
+
+    if store.forget(id)? {
+        store.save()?;
+        outln!("
+forgotten, and checkpointed into {}", data_dir.display());
+    } else {
+        outln!("
+nothing to forget.");
+    }
+    Ok(())
+}
+
+/// `lore attest` subcommands.
+///
+/// `verify` is present in every build; `sign` only with `--features attest`. That asymmetry is the
+/// point of `STRATEGY` gate 7: a reviewer must be able to check an artifact, and a build that cannot
+/// check a signature says so and exits 2 rather than reporting a pass it did not establish.
+#[derive(Subcommand)]
+enum AttestCmd {
+    /// Check a bundle against its attestation.
+    Verify {
+        /// The bundle file.
+        bundle: PathBuf,
+        /// The detached attestation (JSON).
+        #[arg(long, short)]
+        attestation: PathBuf,
+        /// The public key you trust, hex. **Pass this.** Without it the check shows only that the
+        /// file is internally consistent — which anyone can arrange for any bytes.
+        #[arg(long)]
+        key: Option<String>,
+        /// Suppress the success line; the exit code still says everything.
+        #[arg(long, short)]
+        quiet: bool,
+    },
+    /// Sign a bundle, producing a detached attestation.
+    #[cfg(feature = "attest")]
+    Sign {
+        /// The bundle file.
+        bundle: PathBuf,
+        /// A file holding the 32-byte Ed25519 signing key, hex.
+        #[arg(long)]
+        key: PathBuf,
+        /// Where to write the attestation. Omit for stdout.
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+        /// Who is signing, and under what authority. Recorded, never inferred.
+        #[arg(long)]
+        signer: Option<String>,
+    },
+}
+
+/// A `YYYY-MM-DD` day in UTC, as epoch milliseconds.
+///
+/// `end_of_day` pushes to 23:59:59.999 so `--until 2026-03-31` includes the 31st. A range that
+/// silently excluded its own last day would produce an evidence bundle missing the material a
+/// reviewer asked for, and nobody would notice until they compared counts.
+fn parse_day(day: &str, end_of_day: bool) -> anyhow::Result<i64> {
+    let d = chrono::NaiveDate::parse_from_str(day.trim(), "%Y-%m-%d")
+        .with_context(|| format!("`{day}` is not a date — expected YYYY-MM-DD"))?;
+    let t = if end_of_day {
+        d.and_hms_milli_opt(23, 59, 59, 999)
+    } else {
+        d.and_hms_opt(0, 0, 0)
+    }
+    .ok_or_else(|| anyhow::anyhow!("`{day}` is not a valid instant"))?;
+    Ok(t.and_utc().timestamp_millis())
+}
+
+/// Exit 2 — the tool could not do its job, which is neither a pass nor a refusal.
+///
+/// Kept distinct from the `anyhow` path on purpose. `main` turns a returned error into exit 1, and 1
+/// is the code that means "this evidence is not what it claims". A missing file reported as 1 tells a
+/// reviewer their artifact was tampered with, and tells a pipeline to raise a security incident over
+/// a bad path. `lore-audit` draws the same line for the same reason.
+fn could_not_check(why: &str) -> ! {
+    eprintln!("lore attest: {why}");
+    std::process::exit(2);
+}
+
+/// `lore attest` — sign a bundle, or check a signature.
+fn cmd_attest(cmd: AttestCmd) -> anyhow::Result<()> {
+    match cmd {
+        AttestCmd::Verify { bundle, attestation, key, quiet } => {
+            let Ok(bytes) = std::fs::read(&bundle) else {
+                could_not_check(&format!("cannot read {}", bundle.display()));
+            };
+            let Ok(text) = std::fs::read_to_string(&attestation) else {
+                could_not_check(&format!("cannot read {}", attestation.display()));
+            };
+            // A malformed attestation is also "could not check": the document is unusable, which is
+            // a different thing from a bundle that failed a check the document defined.
+            let att = match lore::attest::parse(&text) {
+                Ok(a) => a,
+                Err(e) => could_not_check(&format!("{}: {e}", attestation.display())),
+            };
+
+            #[cfg(feature = "attest")]
+            {
+                match lore::attest::verify(&bytes, &att, key.as_deref()) {
+                    Ok(v) => {
+                        if !quiet {
+                            outln!(
+                                "OK  {}: signed by {}{}",
+                                bundle.display(),
+                                v.public_key,
+                                v.signer.map(|s| format!(" ({s})")).unwrap_or_default()
+                            );
+                            outln!("  body digest: {}", v.body_digest);
+                        }
+                        if key.is_none() {
+                            // Say what was NOT established. Anyone can sign any bytes with a key
+                            // they generated a moment ago, so a check with no expected key proves
+                            // only internal consistency.
+                            eprintln!(
+                                "note: no --key given, so this only shows the file is internally \
+                                 consistent. Pass the key you trust."
+                            );
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("REFUSED  {}: {e}", bundle.display());
+                        std::process::exit(1);
+                    }
+                }
+            }
+            #[cfg(not(feature = "attest"))]
+            {
+                let _ = (&att, &key, quiet);
+                match lore::attest::check_digests_only(&bytes, &att) {
+                    Ok(()) => {
+                        // Deliberately not "OK": without the feature this build cannot check a
+                        // signature at all, and reporting success would be a lie of omission.
+                        eprintln!(
+                            "cannot verify: this build has no signature support (rebuild with \
+                             --features attest). The digests match, which catches corruption and \
+                             NOT tampering — an attacker who rewrites a bundle rewrites these too."
+                        );
+                        std::process::exit(2);
+                    }
+                    Err(e) => {
+                        eprintln!("REFUSED  {}: {e}", bundle.display());
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "attest")]
+        AttestCmd::Sign { bundle, key, out, signer } => {
+            let Ok(bytes) = std::fs::read(&bundle) else {
+                could_not_check(&format!("cannot read {}", bundle.display()));
+            };
+            let Ok(raw) = std::fs::read_to_string(&key) else {
+                could_not_check(&format!("cannot read {}", key.display()));
+            };
+            let Some(key_bytes) = parse_hex32(raw.trim()) else {
+                could_not_check(&format!("{} is not 32 hex-encoded bytes", key.display()));
+            };
+            let now = chrono::Utc::now().timestamp_millis();
+            let att = lore::attest::sign(&bytes, &key_bytes, signer, now);
+            let json = serde_json::to_string_pretty(&att)?;
+            match out {
+                Some(path) => {
+                    std::fs::write(&path, format!("{json}\n"))?;
+                    eprintln!("wrote {}", path.display());
+                }
+                None => outln!("{json}"),
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "attest")]
+fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, c) in s.as_bytes().chunks_exact(2).enumerate() {
+        out[i] = u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
 /// `lore export` — write a portable bundle.
+#[allow(clippy::too_many_arguments)]
 fn cmd_export(
     out: Option<&Path>,
     scope: &str,
     with_vectors: bool,
     source: Option<String>,
+    since: Option<&str>,
+    until: Option<&str>,
+    since_tag: Option<&str>,
+    until_tag: Option<&str>,
+    repo: Option<&Path>,
     data_dir: &Path,
 ) -> anyhow::Result<()> {
-    use lore::bundle::{self, ExportOptions, Scope};
+    use lore::bundle::{self, ExportOptions, RangeClock, Scope};
 
     let scope = Scope::parse(scope)
         .with_context(|| format!("unknown scope `{scope}` — expected `all` or `authored`"))?;
+
+    // Dates and tags are deliberately separate flags on separate clocks, and clap refuses the
+    // combination. A tag range asks about the work ("what was decided while 4.2 was built"), a date
+    // range asks about our records ("what did you hold in Q1") — and a decision made during the 4.2
+    // window but indexed months later belongs in the first answer and not the second.
+    let by_tag = since_tag.is_some() || until_tag.is_some();
+    let range_clock = if by_tag { RangeClock::Content } else { RangeClock::Ingested };
+
+    let (since_ms, until_ms) = if by_tag {
+        let root = repo.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+        let resolve = |rev: &str| -> anyhow::Result<lore::git::ResolvedRev> {
+            let r = lore::git::resolve_rev(&root, rev)?;
+            eprintln!("{rev} → {} ({})", &r.oid[..8.min(r.oid.len())], r.summary);
+            Ok(r)
+        };
+        let s = since_tag.map(resolve).transpose()?.map(|r| r.time_ms);
+        let u = until_tag.map(resolve).transpose()?.map(|r| r.time_ms);
+        (s, u)
+    } else {
+        (
+            since.map(|d| parse_day(d, false)).transpose()?,
+            until.map(|d| parse_day(d, true)).transpose()?,
+        )
+    };
+
+    if let (Some(s), Some(u)) = (since_ms, until_ms) {
+        if s > u {
+            anyhow::bail!(
+                "the range starts after it ends, so it is empty — check the order of {}",
+                if by_tag { "--since-tag / --until-tag" } else { "--since / --until" }
+            );
+        }
+    }
     let store = open_for_read(data_dir)?;
-    let opts = ExportOptions { scope, with_vectors, source };
+    let opts =
+        ExportOptions { scope, range_clock, since_ms, until_ms, with_vectors, source };
 
     // stdout when no path (or `-`), so `lore export | ssh host lore import` works.
     let to_stdout = out.is_none_or(|p| p.as_os_str() == "-");
@@ -1147,18 +1836,18 @@ fn cmd_import(
     let created = chrono::DateTime::from_timestamp_millis(m.created_ms)
         .map(|d| d.to_rfc3339())
         .unwrap_or_else(|| m.created_ms.to_string());
-    println!("bundle    format v{} · written by lore {} · {created}", m.bundle_format, m.lore_version);
-    println!("scope     {} — {} node(s), {} edge(s), {} label(s){}",
+    outln!("bundle    format v{} · written by lore {} · {created}", m.bundle_format, m.lore_version);
+    outln!("scope     {} — {} node(s), {} edge(s), {} label(s){}",
         m.scope, m.counts.nodes, m.counts.edges, m.counts.labels,
         if m.counts.head { ", a trained head" } else { "" });
     if let Some(src) = &m.source {
-        println!("source    {src}   (as stated by the sender — not verified)");
+        outln!("source    {src}   (as stated by the sender — not verified)");
     }
     if parsed.skipped > 0 {
-        println!("WARNING   {} line(s) could not be parsed and will be ignored", parsed.skipped);
+        outln!("WARNING   {} line(s) could not be parsed and will be ignored", parsed.skipped);
     }
-    println!("note      {}", m.note);
-    println!();
+    outln!("note      {}", m.note);
+    outln!();
 
     // A dry run only reads, so it can use a snapshot and never contends for the write lock.
     let mut store = if dry_run { open_for_read(data_dir)? } else { Store::open_auto(data_dir)? };
@@ -1171,42 +1860,42 @@ fn cmd_import(
 
     let g = &report.graph;
     let verb = if dry_run { "would add" } else { "added" };
-    println!(
+    outln!(
         "{verb}    {} new node(s), {} already known · {} new edge(s), {} already known",
         g.nodes_new, g.nodes_existing, g.edges_new, g.edges_existing
     );
     if g.vectors_carried > 0 {
-        println!("vectors   {} adopted from the bundle (same embedder)", g.vectors_carried);
+        outln!("vectors   {} adopted from the bundle (same embedder)", g.vectors_carried);
     }
     if g.vectors_reembedded > 0 {
-        println!("vectors   {} recomputed with this store's embedder", g.vectors_reembedded);
+        outln!("vectors   {} recomputed with this store's embedder", g.vectors_reembedded);
     }
     if report.vectors_rebased {
-        println!("          (the bundle's own vectors were from a different embedder, so they were discarded)");
+        outln!("          (the bundle's own vectors were from a different embedder, so they were discarded)");
     }
     if report.labels_added > 0 {
-        println!("labels    {} {}", report.labels_added, if dry_run { "would be recorded" } else { "recorded" });
+        outln!("labels    {} {}", report.labels_added, if dry_run { "would be recorded" } else { "recorded" });
     }
     if report.head_installed {
-        println!(
+        outln!(
             "head      {} — `LORE_INTENT_ROUTING=1` to use it",
             if dry_run { "would be installed" } else { "installed" }
         );
     }
     if let Some(why) = &report.head_skipped {
-        println!("head      SKIPPED — {why}");
+        outln!("head      SKIPPED — {why}");
     }
 
     if dry_run {
-        println!("\n--dry-run: nothing was written. Re-run without it to apply.");
+        outln!("\n--dry-run: nothing was written. Re-run without it to apply.");
         return Ok(());
     }
 
     store.save()?;
     if g.is_noop() {
-        println!("\nnothing new — this graph already knew everything in the bundle.");
+        outln!("\nnothing new — this graph already knew everything in the bundle.");
     } else {
-        println!("\ncheckpointed into {}", data_dir.display());
+        outln!("\ncheckpointed into {}", data_dir.display());
     }
     Ok(())
 }
@@ -1238,22 +1927,22 @@ fn cmd_intent(cmd: IntentCmd) -> anyhow::Result<()> {
 
     match cmd {
         IntentCmd::Status { data_dir, probe } => {
-            println!("intent routing: {}", if intent::routing_enabled() {
+            outln!("intent routing: {}", if intent::routing_enabled() {
                 "ON (LORE_INTENT_ROUTING)"
             } else {
                 "off — set LORE_INTENT_ROUTING=1 to rank by intent, or pass `lore ask --intent <i>`"
             });
-            println!("System-1 provider: {}", lore::systemone::status());
+            outln!("System-1 provider: {}", lore::systemone::status());
             if probe {
                 match probe_systemone() {
-                    Ok(msg) => println!("probe:             {msg}"),
-                    Err(e) => println!("probe:             FAILED — {e}"),
+                    Ok(msg) => outln!("probe:             {msg}"),
+                    Err(e) => outln!("probe:             FAILED — {e}"),
                 }
             }
 
             let head = OnboardHead::load(&head_path(&data_dir));
             match &head {
-                Ok(h) => println!(
+                Ok(h) => outln!(
                     "onboard head:      trained on {} labels over {} classes ({}), embedder {}, dim {}",
                     h.trained_on,
                     h.classes.len(),
@@ -1261,18 +1950,18 @@ fn cmd_intent(cmd: IntentCmd) -> anyhow::Result<()> {
                     h.embedder,
                     h.dim
                 ),
-                Err(_) => println!(
+                Err(_) => outln!(
                     "onboard head:      none yet — label some queries, then `lore intent train`"
                 ),
             }
 
             let labels = read_labels(&data_dir).unwrap_or_default();
-            println!("labels:            {} at {}", labels.len(), labels_path(&data_dir).display());
+            outln!("labels:            {} at {}", labels.len(), labels_path(&data_dir).display());
 
-            println!("\nSystem-1 providers with presets (any other server on the same");
-            println!("`POST /v1/systemone` endpoint works via LORE_SYSTEMONE_ENDPOINT):");
+            outln!("\nSystem-1 providers with presets (any other server on the same");
+            outln!("`POST /v1/systemone` endpoint works via LORE_SYSTEMONE_ENDPOINT):");
             for p in lore::systemone::PRESET_PROVIDERS {
-                println!(
+                outln!(
                     "  {:<10} {:<42} key {:<9} model {}",
                     p.id(),
                     p.default_endpoint().unwrap_or("-"),
@@ -1281,9 +1970,9 @@ fn cmd_intent(cmd: IntentCmd) -> anyhow::Result<()> {
                 );
             }
 
-            println!("\nintents:");
+            outln!("\nintents:");
             for i in intent::Intent::ALL {
-                println!("  {:<15} {}", i.as_str(), i.describe());
+                outln!("  {:<15} {}", i.as_str(), i.describe());
             }
             Ok(())
         }
@@ -1300,7 +1989,7 @@ fn cmd_intent(cmd: IntentCmd) -> anyhow::Result<()> {
             let plan = routed.plan();
 
             if json {
-                println!(
+                outln!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "query": query,
@@ -1322,14 +2011,14 @@ fn cmd_intent(cmd: IntentCmd) -> anyhow::Result<()> {
                 return Ok(());
             }
 
-            println!("query:      {query}");
-            println!("intent:     {} (confidence {:.2}, via {})", routed.intent, routed.confidence, routed.by);
-            println!("            {}", routed.intent.describe());
+            outln!("query:      {query}");
+            outln!("intent:     {} (confidence {:.2}, via {})", routed.intent, routed.confidence, routed.by);
+            outln!("            {}", routed.intent.describe());
             if routed.by != "heuristic" {
-                println!("heuristic:  {} ({:.2}) — what the deterministic floor would have said",
+                outln!("heuristic:  {} ({:.2}) — what the deterministic floor would have said",
                     heur.intent, heur.confidence);
             }
-            println!(
+            outln!(
                 "plan:       semantic {:.2} · recency {:.2} · graph {:.2} · lexical {:.2} · centrality {:.2}",
                 plan.weights.semantic,
                 plan.weights.recency,
@@ -1337,9 +2026,9 @@ fn cmd_intent(cmd: IntentCmd) -> anyhow::Result<()> {
                 plan.weights.lexical_base,
                 plan.weights.centrality
             );
-            println!("            expand {} seeds · pool {} at k=8", plan.expand_seeds, plan.pool(8));
+            outln!("            expand {} seeds · pool {} at k=8", plan.expand_seeds, plan.pool(8));
             if !intent::routing_enabled() {
-                println!("\nnote: LORE_INTENT_ROUTING is off, so `lore ask` still runs the baseline plan.");
+                outln!("\nnote: LORE_INTENT_ROUTING is off, so `lore ask` still runs the baseline plan.");
             }
             Ok(())
         }
@@ -1356,8 +2045,8 @@ fn cmd_intent(cmd: IntentCmd) -> anyhow::Result<()> {
                 },
             )?;
             let n = read_labels(&data_dir).unwrap_or_default().len();
-            println!("labelled `{query}` as {parsed} ({n} label(s) total)");
-            println!("next: `lore intent train` once at least 2 intents have labels.");
+            outln!("labelled `{query}` as {parsed} ({n} label(s) total)");
+            outln!("next: `lore intent train` once at least 2 intents have labels.");
             Ok(())
         }
 
@@ -1383,7 +2072,7 @@ fn cmd_intent(cmd: IntentCmd) -> anyhow::Result<()> {
                     head.predict(&store.embedder_id(), v).map(|(got, _)| got == *want).unwrap_or(false)
                 })
                 .count();
-            println!(
+            outln!(
                 "fitted {} labels over {} classes ({}) — training accuracy {}/{}",
                 head.trained_on,
                 head.classes.len(),
@@ -1391,16 +2080,16 @@ fn cmd_intent(cmd: IntentCmd) -> anyhow::Result<()> {
                 correct,
                 samples.len()
             );
-            println!("(training accuracy is a fit report, not a generalization estimate)");
+            outln!("(training accuracy is a fit report, not a generalization estimate)");
 
             if dry_run {
-                println!("--dry-run: head not written");
+                outln!("--dry-run: head not written");
                 return Ok(());
             }
             let path = head_path(&data_dir);
             head.save(&path)?;
-            println!("wrote {}", path.display());
-            println!("enable it with LORE_INTENT_ROUTING=1 (or `lore ask --intent <i>` to force a plan).");
+            outln!("wrote {}", path.display());
+            outln!("enable it with LORE_INTENT_ROUTING=1 (or `lore ask --intent <i>` to force a plan).");
             Ok(())
         }
     }

@@ -102,6 +102,64 @@ impl MemGraph {
     /// Returns the new edge's index in [`MemGraph::edges`] when one was added, or `None` when
     /// it was rejected (a missing endpoint) or already present. The delta checkpoint keys off
     /// that index — an edge the graph refused must not be written to redb as if it existed.
+    /// Forget `id` completely — the node, its label postings, its adjacency, its place in the
+    /// traversal graph, and every edge incident to it.
+    ///
+    /// Returns the incident edges that were dropped, so the caller can delete their **durable**
+    /// rows too: an edge row names a `from` and a `to`, so an edge touching a forgotten node is
+    /// still that node's data, and leaving it behind would resurrect a reference to something
+    /// that was erased.
+    ///
+    /// **`edges` is deliberately not compacted.** Its indices are positions that `adj` and the
+    /// store's `Dirty` set both hold, so removing an element would silently re-point every index
+    /// past it. The dropped entries stay as dead weight — unreachable, because both the node and
+    /// every adjacency pointer to them are gone — and are reclaimed by the next full re-index.
+    /// That is the concession `ARCHITECTURE.md` §9.2 anticipated when it said the first change
+    /// that removes nodes must land tombstones rather than mutate in place.
+    pub fn forget_node(&mut self, id: NodeId) -> Vec<Edge> {
+        let Some(node) = self.nodes.remove(&id) else { return Vec::new() };
+        self.labels.remove(id, &node.label);
+
+        // Incident edges come from the adjacency index, so this is O(degree), not O(E).
+        let incident = self.adj.remove(&id).unwrap_or_default();
+        let mut removed = Vec::with_capacity(incident.len());
+        for i in incident {
+            let Some(edge) = self.edges.get(i).cloned() else { continue };
+            self.edge_keys.remove(&(edge.from, edge.to, edge.kind.tag()));
+            // The same index is listed under BOTH endpoints. Drop it from the other one as well,
+            // or a later `neighbors()` on that node walks an edge into a node that is gone.
+            let other = if edge.from == id { edge.to } else { edge.from };
+            if let Some(v) = self.adj.get_mut(&other) {
+                v.retain(|x| *x != i);
+            }
+            if edge.kind == EdgeKind::Supersedes {
+                self.superseded_by.remove(&edge.to);
+            }
+            removed.push(edge);
+        }
+
+        // `StableDiGraph` is what makes this safe: removing a node leaves every other
+        // `NodeIndex` valid, so `ix` does not need rebuilding.
+        if let Some(nx) = self.ix.remove(&id) {
+            self.g.remove_node(nx);
+        }
+        // Whether the forgotten node was the superseded or the superseder, the relation goes.
+        self.superseded_by.remove(&id);
+        self.superseded_by.retain(|_, superseder| *superseder != id);
+        removed
+    }
+
+    /// Edges whose endpoints are both still present.
+    ///
+    /// The one rule that keeps a forgotten node from leaking through a direct `edges` scan:
+    /// **an edge is live iff both of its endpoints are.** Anything that reads `edges` in bulk
+    /// rather than through `neighbors()` should come through here.
+    pub fn live_edges(&self) -> impl Iterator<Item = &Edge> + '_ {
+        self.edges
+            .iter()
+            .filter(|e| self.nodes.contains_key(&e.from) && self.nodes.contains_key(&e.to))
+    }
+
     pub fn upsert_edge(&mut self, edge: Edge) -> Option<usize> {
         let key = (edge.from, edge.to, edge.kind.tag());
         if !self.ix.contains_key(&edge.from) || !self.ix.contains_key(&edge.to) {
@@ -128,6 +186,32 @@ impl MemGraph {
     /// Edge degree (incident edge count) — a cheap centrality proxy for the recall prior (R4).
     pub fn degree(&self, id: NodeId) -> usize {
         self.adj.get(&id).map_or(0, |v| v.len())
+    }
+
+    /// Degree counting only edges whose *other* endpoint passes `visible`.
+    ///
+    /// The centrality prior is `ln(1+degree)`, so a plain degree count leaks: two callers looking at
+    /// the same permitted decision would score it differently, and the difference measures how much
+    /// material they cannot see links to it. This is the version a scoped read must use — see
+    /// `crate::lens`.
+    ///
+    /// Both endpoints are tested against `visible`, not just the far one, because an edge from a node
+    /// the caller cannot see is not a link they may count either. `centrality_prior` only ever scores
+    /// a node that already passed the lens, so testing `id` changes nothing there — it is here so
+    /// that a future caller who forgets gets zero rather than a number it was not entitled to.
+    pub fn degree_where(&self, id: NodeId, visible: impl Fn(&Node) -> bool) -> usize {
+        if !self.nodes.get(&id).is_some_and(&visible) {
+            return 0;
+        }
+        let Some(incident) = self.adj.get(&id) else { return 0 };
+        incident
+            .iter()
+            .filter(|&&ix| {
+                let Some(e) = self.edges.get(ix) else { return false };
+                let other = if e.from == id { e.to } else { e.from };
+                self.nodes.get(&other).is_some_and(&visible)
+            })
+            .count()
     }
 
     /// The current node that supersedes `id`, following the `Supersedes` chain to its head

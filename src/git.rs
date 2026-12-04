@@ -20,6 +20,7 @@
 use std::ops::ControlFlow;
 use std::path::Path;
 
+use anyhow::Context as _;
 use gix::bstr::ByteSlice;
 
 /// One commit, flattened to the fields the graph cites.
@@ -81,6 +82,53 @@ pub fn mine(root: &Path, cap: usize) -> Option<History> {
 /// contemporaneous-commit lookup when stamping sessions. `None` if no readable git repo.
 pub fn timeline(root: &Path, cap: usize) -> Option<History> {
     run(root, cap, false)
+}
+
+/// A git rev-spec resolved to the commit it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRev {
+    /// The rev-spec as given, for an error message that names what the operator typed.
+    pub rev: String,
+    /// Full hex oid of the commit it peeled to.
+    pub oid: String,
+    /// Commit time, epoch millis.
+    pub time_ms: i64,
+    /// First line of the commit message.
+    pub summary: String,
+}
+
+/// Resolve a rev-spec — a tag, a branch, a sha — to the commit it names.
+///
+/// For scoping a bundle by **release**: "the decisions behind release 4.2" is a pair of tags, and
+/// what an exporter needs from them is the window of time between their commits.
+///
+/// Peels through annotated tags, which point at a tag object rather than a commit. Without that,
+/// `v4.2` created with `git tag -a` would resolve to an object whose "time" is the tagger's, not the
+/// commit's — usually close, occasionally not, and wrong in a way nobody would think to check.
+pub fn resolve_rev(root: &Path, rev: &str) -> anyhow::Result<ResolvedRev> {
+    let repo = gix::discover(root)
+        .with_context(|| format!("no git repository at {}", root.display()))?;
+    let id = repo
+        .rev_parse_single(rev)
+        .with_context(|| format!("`{rev}` is not a tag, branch or commit in {}", root.display()))?;
+    let commit = id
+        .object()
+        .with_context(|| format!("`{rev}` names an object that cannot be read"))?
+        .peel_to_commit()
+        .with_context(|| format!("`{rev}` does not name a commit"))?;
+    let summary = commit
+        .message_raw()
+        .ok()
+        .and_then(|m: &gix::bstr::BStr| {
+            m.lines().next().map(|l| String::from_utf8_lossy(l).trim().to_string())
+        })
+        .unwrap_or_default();
+    Ok(ResolvedRev {
+        rev: rev.to_string(),
+        oid: commit.id().to_hex().to_string(),
+        time_ms: commit.time().map(|t| t.seconds * 1000).unwrap_or(0),
+        summary,
+    })
 }
 
 fn run(root: &Path, cap: usize, with_diffs: bool) -> Option<History> {

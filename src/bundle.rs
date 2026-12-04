@@ -207,6 +207,19 @@ impl Record {
 #[derive(Debug, Clone)]
 pub struct ExportOptions {
     pub scope: Scope,
+    /// Which clock [`ExportOptions::since_ms`] and `until_ms` are measured against.
+    ///
+    /// Default [`RangeClock::Ingested`]. The two answer different questions and a release range
+    /// wants the other one — see [`RangeClock`].
+    pub range_clock: RangeClock,
+    /// Only export memory at or after this instant, if set.
+    ///
+    /// A node with no usable timestamp under the chosen clock is **excluded** from a ranged export.
+    /// Fail closed: a bundle claiming to cover a window must not carry memory that cannot be shown
+    /// to be in it.
+    pub since_ms: Option<i64>,
+    /// Only export memory at or before this instant, if set. Inclusive, like `since_ms`.
+    pub until_ms: Option<i64>,
     /// Carry the raw embedding values. Only useful when the recipient runs the same embedder;
     /// makes the bundle much larger and non-portable across embedders.
     pub with_vectors: bool,
@@ -216,7 +229,55 @@ pub struct ExportOptions {
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        ExportOptions { scope: Scope::All, with_vectors: false, source: None }
+        ExportOptions {
+            scope: Scope::All,
+            range_clock: RangeClock::Ingested,
+            since_ms: None,
+            until_ms: None,
+            with_vectors: false,
+            source: None,
+        }
+    }
+}
+
+/// Which time a ranged export measures.
+///
+/// Two questions wear the same words, and a release range wants the opposite answer from a date
+/// range — so the clock is named rather than assumed. `crate::retention::Clock` draws the same
+/// distinction for the same reason; `crate::model::Node` documents where the two timestamps come
+/// from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RangeClock {
+    /// When this store **learned** it — `ingested_ms`, falling back to `last_updated_ms` for rows
+    /// written before that field existed.
+    ///
+    /// The right clock for an explicit date window, which is a question about *our records*: "what
+    /// did you hold between January and March". A transcript from last year indexed in February is
+    /// part of that answer.
+    Ingested,
+    /// When the thing it describes **happened** — `last_updated_ms`.
+    ///
+    /// The right clock for a release window, which is a question about *the work*: "what was decided
+    /// while 4.2 was being built". A decision made during that window belongs in the answer however
+    /// long afterwards it was indexed — and under `Ingested` it would be missing, which is exactly
+    /// the material a reviewer asking about a release is looking for.
+    Content,
+}
+
+impl RangeClock {
+    /// The node's timestamp under this clock, or `None` when it carries no usable one.
+    fn stamp(self, n: &Node) -> Option<i64> {
+        match self {
+            // `ingested_ms: 0` means "written before this field existed", not "written at the
+            // epoch" — reading it as a time would place every legacy node in 1970.
+            RangeClock::Ingested => match (n.ingested_ms, n.last_updated_ms) {
+                (0, 0) => None,
+                (0, fallback) => Some(fallback),
+                (ingested, _) => Some(ingested),
+            },
+            RangeClock::Content => (n.last_updated_ms != 0).then_some(n.last_updated_ms),
+        }
     }
 }
 
@@ -230,7 +291,7 @@ pub fn export<W: Write>(
     opts: &ExportOptions,
     out: &mut W,
 ) -> anyhow::Result<Manifest> {
-    let (nodes, edges) = select(store, opts.scope);
+    let (nodes, edges) = select(store, opts);
 
     // Vector slots follow the nodes we are actually sending, so a bundle never references a node
     // it does not carry.
@@ -298,13 +359,29 @@ pub fn export<W: Write>(
 /// unchanged graph must be **byte-identical**: a diff of two bundles should show what changed in
 /// the graph, not what changed in a hash seed, and an evidence export that is going to carry a
 /// signature has to be reproducible by whoever checks it (`STRATEGY-2026-2029.md` C4).
-fn select(store: &Store, scope: Scope) -> (Vec<Node>, Vec<Edge>) {
-    let mut nodes: Vec<Node> = match scope {
-        Scope::All => store.graph.nodes.values().cloned().collect(),
-        Scope::Authored => {
-            store.graph.nodes.values().filter(|n| crate::store::is_manual_note(n)).cloned().collect()
-        }
-    };
+fn in_range(n: &Node, clock: RangeClock, since_ms: Option<i64>, until_ms: Option<i64>) -> bool {
+    if since_ms.is_none() && until_ms.is_none() {
+        return true;
+    }
+    // Undatable memory is excluded from a ranged export rather than included by default: a bundle
+    // that claims to cover a window must not carry material that cannot be shown to be in it.
+    let Some(at) = clock.stamp(n) else { return false };
+    since_ms.is_none_or(|s| at >= s) && until_ms.is_none_or(|u| at <= u)
+}
+
+fn select(store: &Store, opts: &ExportOptions) -> (Vec<Node>, Vec<Edge>) {
+    let scope = opts.scope;
+    let mut nodes: Vec<Node> = store
+        .graph
+        .nodes
+        .values()
+        .filter(|n| match scope {
+            Scope::All => true,
+            Scope::Authored => crate::store::is_manual_note(n),
+        })
+        .filter(|n| in_range(n, opts.range_clock, opts.since_ms, opts.until_ms))
+        .cloned()
+        .collect();
     nodes.sort_unstable_by_key(|n| n.id);
     let keep: std::collections::HashSet<NodeId> = nodes.iter().map(|n| n.id).collect();
     let mut edges: Vec<Edge> = store

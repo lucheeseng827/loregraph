@@ -1,0 +1,21 @@
+# MCPdef in front of loregraph, as compose.yaml runs it: Streamable HTTP to the
+# agents, stdio to `lore mcp`, which reads the graph mounted at /var/lib/lore.
+
+[gateway]
+listen = "0.0.0.0:7878"              # compose publishes it on the host's loopback
+audit  = "/var/lib/mcpdef/audit.log" # on the mcpdef-audit volume
+
+[[server]]
+id        = "loregraph"
+transport = "stdio"
+command   = ["lore", "mcp", "--read-only", "--data-dir", "/var/lib/lore"]
+# The recall tools. memory.note, the one tool that writes, is not on the list,
+# so MCPdef refuses it before loregraph sees it, and the agent is told why: the
+# graph here is read, and kept by the writer where the transcripts are.
+tools = [
+  "memory.context",
+  "memory.search",
+  "memory.recall_decision",
+  "memory.related",
+  "memory.timeline",
+]

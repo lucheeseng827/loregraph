@@ -116,7 +116,18 @@ pub struct ContextPack {
     pub used_tokens: usize,
     /// Per-section counts of candidates the budget could not fit. Non-zero means "ask for more".
     pub dropped: BTreeMap<String, usize>,
-    pub generated_ms: i64,
+    /// **The graph state this pack reflects** — the same watermark the `cursor` carries,
+    /// exposed as a timestamp so a human can read it.
+    ///
+    /// Deliberately **not** wall-clock. It used to be `Utc::now()`, which meant two packs over
+    /// an unchanged graph differed — and since the rendered header is the *front* of the brief,
+    /// and a prompt cache is a prefix match, that re-billed the whole cached prefix at every
+    /// minute boundary for nothing. Tying it to the memory instead makes the pack byte-identical
+    /// whenever the memory is, which is the property that makes a brief safe to cache.
+    ///
+    /// `0` means nothing was observed in this scope (an empty or unknown repo); the renderer
+    /// omits the clause rather than printing 1970.
+    pub as_of_ms: i64,
     /// The rendered brief — paste-ready for a system prompt, `CLAUDE.md` or `AGENTS.md`.
     pub markdown: String,
 }
@@ -148,8 +159,12 @@ const QUOTAS: [(&str, f32); 5] = [
 
 /// Build the continuity pack.
 pub fn build(store: &Store, req: &ContextRequest) -> ContextPack {
-    let now = chrono::Utc::now().timestamp_millis();
     let (repo_scope, commit) = resolve_scope(store, req.scope.as_deref());
+    // The clock this pack is scored and stamped against: the newest thing **this scope** has
+    // observed, not the current time and not the whole store. Everything downstream of it is
+    // therefore a pure function of the memory this brief can actually show — see
+    // [`ContextPack::as_of_ms`] and `scope_clock`.
+    let clock = scope_clock(store, repo_scope.as_deref());
     let scope_key = repo_scope.clone().unwrap_or_else(|| "*".to_string());
     let scope_hash = scope_fingerprint(&scope_key);
 
@@ -163,7 +178,7 @@ pub fn build(store: &Store, req: &ContextRequest) -> ContextPack {
         },
     };
 
-    let mut candidates = collect(store, repo_scope.as_deref(), &scope_key, req, since_ms);
+    let mut candidates = collect(store, repo_scope.as_deref(), &scope_key, req, since_ms, clock);
     // The watermark is the state this pack observed, not the last item that fit — see the module
     // docs. Computed over every *candidate* (dropped ones included) so a delta stays monotone.
     let watermark = candidates.watermark.max(since_ms.unwrap_or(0));
@@ -200,7 +215,7 @@ pub fn build(store: &Store, req: &ContextRequest) -> ContextPack {
         budget_tokens: req.budget_tokens,
         used_tokens,
         dropped,
-        generated_ms: now,
+        as_of_ms: watermark,
         markdown: String::new(),
     };
     pack.markdown = render(&pack);
@@ -395,6 +410,35 @@ fn parse_cursor(raw: &str, scope_hash: &str) -> Result<i64, String> {
     }
 }
 
+/// The newest moment **this scope** has observed — the pack's clock.
+///
+/// Scoped rather than store-wide, and that distinction is the whole point. `as_of_ms` and the
+/// `cursor` are computed from this scope's candidates, so a clock taken over every node would
+/// let another repo's ingest move this brief: repo B gains memory, the global clock jumps, repo
+/// A's focus section re-ranks against it (every `rec` decays by a new factor, so near-tied
+/// candidates can swap) — while repo A's watermark, and therefore its cursor, has not moved. The
+/// next delta from that cursor would then answer `up_to_date` about a brief whose bytes had
+/// changed, which is exactly the staleness a cacheable brief must not have.
+///
+/// The membership test is `node_in_scope`, the same one the sections use, so the clock covers
+/// precisely the nodes that could appear in this brief — hand-written notes included, since they
+/// are scoped by topic and do show up in every brief, so a new note genuinely is new memory here.
+/// An unscoped brief (`scope` = `*`) sees every node, which is the store-wide max it always was.
+///
+/// One pass over the nodes, which `collect` already does for the sessions and files sections.
+/// `0` for an empty store or a scope with no memory, which the renderer handles.
+pub fn scope_clock(store: &Store, repo_scope: Option<&str>) -> i64 {
+    let owned_by = if repo_scope.is_some() { owners(store) } else { HashMap::new() };
+    store
+        .graph
+        .nodes
+        .values()
+        .filter(|n| node_in_scope(store, repo_scope, &owned_by, n.id))
+        .map(|n| n.observed_ms())
+        .max()
+        .unwrap_or(0)
+}
+
 /// Gather every candidate, ranked, before the budget is applied.
 fn collect(
     store: &Store,
@@ -402,6 +446,7 @@ fn collect(
     scope_key: &str,
     req: &ContextRequest,
     since_ms: Option<i64>,
+    clock: i64,
 ) -> Candidates {
     let mut watermark = 0i64;
     let mut sections = Sections::default();
@@ -466,7 +511,10 @@ fn collect(
     // it, under the one section the caller reads most closely.
     if let Some(focus) = req.focus.as_deref().filter(|f| !f.trim().is_empty()) {
         let owned_by = if repo_scope.is_some() { owners(store) } else { HashMap::new() };
-        for e in ask::recall(store, focus, 12).results {
+        // `recall_at`, not `recall`: the focus section is ranked against the graph's own clock
+        // so that an unchanged graph produces an identical pack. A live `lore ask` keeps the
+        // wall clock, where "recent" should mean recent to the person asking.
+        for e in ask::recall_at(store, focus, 12, clock).results {
             let Ok(id) = e.id.parse::<NodeId>() else { continue };
             let Some(n) = store.graph.get(id) else { continue };
             if !node_in_scope(store, repo_scope, &owned_by, id) {
@@ -670,7 +718,8 @@ fn ts(ms: i64) -> String {
 
 /// Render the pack as the markdown an agent actually pastes into its context.
 ///
-/// Deterministic and stable: no wall-clock in the body (only the explicit `generated` line),
+/// Deterministic and stable: no wall-clock anywhere, including the header (see
+/// [`ContextPack::as_of_ms`]),
 /// fixed section order, fixed bullet shape.
 pub fn render(p: &ContextPack) -> String {
     let mut out = String::new();
@@ -678,7 +727,14 @@ pub fn render(p: &ContextPack) -> String {
     if let Some(c) = &p.scope.commit {
         out.push_str(&format!("_repo at commit {c}_\n"));
     }
-    out.push_str(&format!("_cursor `{}` · generated {}_\n", p.cursor, ts(p.generated_ms)));
+    // The cursor and a human rendering of the watermark inside it. No wall-clock anywhere in
+    // the pack, so two briefs over an unchanged graph are byte-identical and a cached prompt
+    // prefix built from one stays valid until the memory actually moves.
+    if p.as_of_ms > 0 {
+        out.push_str(&format!("_cursor `{}` · memory as of {}_\n", p.cursor, ts(p.as_of_ms)));
+    } else {
+        out.push_str(&format!("_cursor `{}`_\n", p.cursor));
+    }
     if let Some(r) = &p.reset_reason {
         out.push_str(&format!("_(full brief: {r})_\n"));
     } else if p.delta {

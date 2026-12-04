@@ -6,13 +6,500 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [0.2.0] — unreleased
+## [0.3.0] — unreleased
 
-> **Tagging pending.** The intended next tag is `loregraph-oss-v0.2.0-rc.1` — a release candidate
-> on purpose: the previous tag was `loregraph-oss-v0.1.0` (0.1.1 shipped without one), so the
-> release pipeline has not been exercised for two versions, and the workflow gates crates.io and
-> the Homebrew formula on non-pre-release tags. It is **not pushed yet**, so do not expect to
-> install it. Once it exists and the pipeline is green end to end, `v0.2.0` follows.
+Everything since 0.2.0, in one release. Each part below says what it adds, newest first.
+
+### The continuity pack, byte-identical whenever the graph is; and loregraph behind MCPdef
+
+#### Changed
+
+- **The continuity pack is now byte-identical whenever the graph is.** `ContextPack`
+  carried `generated_ms: Utc::now()`, rendered into the brief's header as
+  `· generated <ts>` at minute precision. Since the header is the *front* of the brief and a
+  prompt cache is a prefix match, that invalidated a cached brief at every minute boundary —
+  re-billing the whole prefix for a change that said nothing had happened. The field is now
+  **`as_of_ms`**, the same watermark the `cursor` already carries, rendered as
+  `· memory as of <ts>`: the brief changes when your memory changes and not before, which is
+  exactly when a cached prefix should be invalidated.
+
+  A second wall clock sat behind the `focus` section, which ranks through `ask::recall`: its
+  recency term decayed against `now`, so two near-tied candidates could swap places purely
+  because time had passed. The pack now ranks through the new **`ask::recall_at`** against the
+  graph's own clock. **Live query paths are unchanged** — `lore ask`, `memory.search` and
+  `GET /v1/search` still measure recency against the wall clock, where "recent" should mean
+  recent to the person asking.
+
+  *Breaking, for anyone reading the JSON:* `generated_ms` is gone; read `as_of_ms`. Its meaning
+  differs — it is the state the pack reflects, not when it was produced. The rendered header
+  says `memory as of` instead of `generated`, and omits the clause entirely for a scope with no
+  memory rather than printing 1970.
+
+  Pinned by `tests/continuity.rs::an_unchanged_graph_renders_a_byte_identical_pack_and_a_changed_one_does_not`
+  (which also de-flakes the pre-existing determinism check next to it — it compared two briefs
+  that agreed only while they fell inside the same minute) and by
+  `ask::tests::the_recall_clock_is_a_real_input_so_the_context_pack_can_pin_it`.
+
+#### Added
+
+- **`examples/mcpdef/`: loregraph behind MCPdef**, the MCP gateway: only the memory tools
+  you list pass, and every call goes to a hash-chained ledger that `mcpdef audit verify`
+  checks. Two setups:
+  - `mcpdef.toml`, on your own machine: register `mcpdef run --config mcpdef.toml` where
+    you registered `lore mcp`, and MCPdef starts `lore mcp` itself;
+  - `compose.yaml`, one memory for a team's agents: MCPdef serves Streamable HTTP on
+    loopback, runs `lore mcp --read-only` on a graph mounted read-only, and refuses
+    `memory.note`, the graph's writer staying where the transcripts are. Its image is
+    MCPdef's with `lore` copied in, since loregraph speaks MCP over stdio.
+
+  `examples/mcpdef/check.sh` runs both on a graph of the example sessions, and the
+  quick start's MCP step names the gateway.
+- **`docs/EFFICIENCY.md`** — the measured token/API cost model for the memory + judge + frontier
+  stack, and **`examples/jev-tandem/measure.py`**, which reproduces every figure in it against
+  your own graph.
+- **`docs/JEV.md`** and **`docs/TANDEM.md`** — the System-1 judgment seam (Jev, `openjev`, `von`
+  and any other server on the shared `POST /v1/systemone` protocol), and the guide to running it
+  alongside OpenAI/Anthropic with Claude Code and Codex sessions feeding the graph.
+  Runnable end to end in **`examples/jev-tandem/`**.
+### `lore daemon`, and a fix to `lore serve`
+
+**`lore daemon`** — one process owns the data dir, and clients are thin. Plus a security fix in
+`lore serve` that is worth reading first if you have ever passed it a `--addr`.
+
+#### Fixed — the daemon socket was briefly world-accessible, and two daemons could both claim it
+
+Two races in `lore daemon`, both found in review of the daemon (added below).
+
+`UnixListener::bind` created the socket under the process umask and the mode was corrected
+immediately after. "Immediately" is not "atomically": under a permissive umask the socket existed
+as `0777` first, and anything that connected in that window kept its connection after the mode
+changed. The whole authorization model of this daemon is that one permission bit. The socket is now
+created under a restricting `umask`, so it is `0600` from the instant it exists — measured, not
+assumed: `the_socket_is_owner_only_from_the_instant_it_exists` starts the daemon under `umask 000`
+and reads the mode the first moment the path resolves. It observes `0777` without the fix.
+
+Claiming the socket path is three steps — is anything listening, remove what is not, bind — and two
+daemons starting together could interleave them so that the loser removed the *winner's* live socket
+and bound its own: two daemons, only one reachable, and in write mode the loser then died on redb's
+exclusive lock and left its own socket as the new stale one. Reproduced at roughly 1 start in 30.
+The three steps now happen under an exclusive `flock`, released as soon as the socket is bound — the
+first cut held it for the daemon's life, which turned the second daemon's "already listening"
+refusal into an indefinite hang.
+
+#### Fixed — a non-ASCII key made `lore attest verify` abort instead of refuse
+
+The hex decoder sliced its input `&str` by byte index, which panics when the index lands inside a
+multi-byte character. `public_key` and `signature` come out of a document someone else wrote, so a
+key of `"aéb"` — four bytes, even length, a split character — aborted the process with exit 101.
+That says neither "the evidence is not what it claims" (1) nor "we could not check" (2), so the exit
+contract went with it. Decoded over bytes now, and strictly: `from_str_radix` accepts a leading `+`,
+which let `"+f"` decode as `0x0f`.
+
+#### Fixed — a negative retention limit selected every dated node
+
+An age is always greater than a negative number, so `Policy { max_age_ms: -1, .. }` planned a sweep
+over everything in scope. `lore retention` already refused a negative `--max-age-days`; the library
+API did not, and `Policy`'s fields are public. `sweep` now refuses before it reads the store.
+
+#### Fixed — `--since` could be silently dropped when mixed with `--until-tag`
+
+`lore export` guarded `--since-tag` against `--since` and `--until-tag` against `--until`, so
+`--since 2026-01-01 --until-tag v2.0` parsed, took the tag branch, and discarded the date bound
+without a word — an evidence bundle wider than the one asked for, whose manifest does not say so.
+All four pairings are refused now, and the test covers the cross pairs that were missing.
+
+#### Fixed — a deletion receipt could stop halfway and still look whole
+
+Each receipt batch is durable before the next one starts, so a sink that failed on batch two of four
+left a chain that verified and named a prefix of what had been deleted, indistinguishable afterwards
+from a complete receipt for a smaller sweep. Receipts now carry the sweep's name and each batch's
+position, and a terminal completion record is written only once every batch is durable: batch `2/4`
+with no `4/4` is visibly short. Making a *retry* idempotent is not solved and is not solvable in an
+append-only log; the markers make the duplication legible instead.
+
+#### Fixed — `lore serve` would bind any address, unauthenticated
+
+`--addr` accepted anything and the API routes have no authentication, so `--addr 0.0.0.0:7700`
+published every decision and every hand-written note to whoever could reach the port. The doc
+comment said it "binds loopback by default so it never listens on the network unasked", which was
+true of the *default* and did nothing about the flag.
+
+A non-loopback bind now **requires `--expose`**, and the refusal says why rather than only that. With
+`--expose` it still warns on every start. The guard is on the address, not the default, so a typo in
+an address cannot publish a graph.
+
+#### Added — the daemon
+
+```sh
+lore daemon --data-dir .lore            # read-only: holds no lock, serves recall
+lore daemon --allow-write --data-dir .lore
+```
+
+`lore ask` uses it automatically when one is running and falls back to opening the store when not —
+silently, because a memory tool that stops working when a helper process is not running would be a
+worse tool. A stale socket from a killed daemon is a fallback, not an error, and a fresh daemon
+reclaims it.
+
+**The transport is the authorization boundary.** A Unix socket inside the data dir, mode `0600`. That
+is a check the kernel enforces, and it is the same one already protecting the redb file beside it. A
+TCP port on loopback is not a boundary: every local process can connect, and a web page can be made
+to. It also makes the air-gap claim structural — an `AF_UNIX` socket has no address the network can
+route to, and a test asserts the daemon holds no socket outside the unix table.
+
+**Read and mutate are separate grants.** Every request declares the capability it needs, and the
+default is read alone: a daemon serving recall to a swarm of agents cannot be talked into writing.
+Refusals happen before the store is touched, so a missing grant is never a partly-applied one. This
+is deliberately coarse — it has no users and should not pretend to; the unit of trust is "who can
+open this file".
+
+**The lock trade, stated up front.** `--allow-write` holds redb's exclusive lock for the daemon's
+life, so `lore index` cannot run against that data dir until it exits. Without it the daemon holds no
+lock and an external writer indexes alongside, with clients seeing the result because a read-only
+daemon refreshes a stale snapshot per request. Those are the two honest deployments; `lore daemon`
+prints the trade when you choose the first.
+
+#### Fixed — a bug in the daemon's own first cut
+
+Connections were handled **serially**. One client holding an open-but-idle connection blocked every
+other client, so a swarm of agents would have deadlocked after the first one connected — the exact
+failure the daemon exists to prevent. Requests still queue on the store's mutex, which is intended
+and correct; connections no longer queue on each other. Caught by a test that hung, and now pinned by
+one that fails in ten seconds with the right diagnosis.
+
+### Scoping a bundle by release
+
+**Scope a bundle by release.** `lore export --since-tag v4.1 --until-tag v4.2` — the other half of
+"by release or date range", and the way the question is actually asked.
+
+#### Added
+
+- **`--since-tag` / `--until-tag`** take any git rev-spec (a tag, a branch, a sha) and resolve it to
+  the commit it names. Annotated tags are **peeled to their commit**, so the window is bounded by
+  commit time rather than by the tagger's — usually close, occasionally not, and wrong in a way
+  nobody would think to check.
+- **`--repo`** says whose tags those are; defaults to the working directory.
+- **`git::resolve_rev`** is the resolver, returning the oid, commit time and subject. The CLI prints
+  each resolution (`v4.1 → a1b2c3d4 (the commit subject)`) so an operator can see which commits
+  bounded the window rather than trusting a date they never saw.
+
+#### A release range measures a different clock, and says so
+
+`--since/--until` are dates on **ingest** time: "what did this store hold in Q1" — a question about
+*our records*. `--since-tag/--until-tag` are on **content** time: "what was decided while 4.2 was
+built" — a question about *the work*.
+
+They give opposite answers for the case that matters. A decision made during the 4.2 window but
+indexed months later belongs in "the decisions behind 4.2", and an ingest-time range would omit it —
+which is exactly the material a reviewer asking about a release is looking for. So `RangeClock` is an
+explicit part of `ExportOptions`, each flag pair names its clock in `--help`, and **mixing a date
+bound with a tag bound is refused**: one window on two clocks is not a window.
+
+A node with no usable timestamp under the chosen clock is excluded either way — a bundle claiming to
+cover a window must not carry material that cannot be shown to be in it.
+
+### Signed evidence
+
+**Signed evidence.** A bundle can now carry a detached attestation — a small separate document saying
+"the holder of this key asserts these exact bytes are what they exported, at this time" — and a
+bundle can be scoped to a date range, which is how a compliance reviewer asks the question.
+
+#### Added
+
+- **`lore attest sign` / `lore attest verify`** and the `attest` module. Exit 0 verified, 1 refused,
+  2 could not check.
+
+  **Verification lives in this crate, not behind a licence.** An artifact only the vendor can check
+  is not evidence, and a reviewer should not need our permission to disbelieve us. Behind a cargo
+  feature so a local single-user install does not carry a signature library it never calls;
+  `ed25519-dalek` is pure Rust (curve25519, no C), so enabling it keeps the air-gap promise.
+
+  Signing sits alongside it for a reason worth stating: putting the signer behind the paid layer
+  would mean an air-gapped shop cannot attest to its **own** graph without a licence, which is the
+  opposite of who this project is for. What a paid layer sells around this is the managed key, the
+  rotation and issuance discipline, and the auditor-ready pack — not the ed25519 call.
+
+- **`lore export --since / --until`** (`YYYY-MM-DD`, UTC). Ranges are on **ingest** time — what we
+  learned in that window — so an old transcript indexed during it belongs in the answer. `--until`
+  includes its own day; a range that silently excluded it would produce a bundle missing what was
+  asked for and nobody would notice until they compared counts. An inverted or unparseable range is
+  an error, not an empty bundle.
+
+  Memory whose ingest time cannot be established is **excluded** from a ranged export. A bundle
+  claiming to cover a window must not carry material that cannot be shown to be in it.
+
+#### Two digests, because there are two different questions
+
+*"Are these the bytes that were signed?"* is what the signature answers, over the whole file.
+*"Can I re-derive this from the source graph?"* is different, and the honest answer is **the body,
+yes; the file, no** — the manifest carries `created_ms`, which legitimately moves, which is why the
+determinism test has always compared bodies. So the attestation records both digests: one over
+everything, one over the record stream. Both are inside the signed message, so neither can be altered
+alone.
+
+A signature over re-derivable bytes would not pin *when* the claim was made; a re-derivation without
+a signature would not say *who* made it. Neither substitutes for the other.
+
+#### What the tool says it has not established
+
+- **Without `--key`, a verify shows only that the file is internally consistent** — which anyone can
+  arrange for any bytes with a key generated a moment ago. The tool prints that on every keyless run
+  rather than letting `OK` imply more.
+- **Without the `attest` feature, a build cannot check a signature at all**, so it exits 2 and says
+  so. It will still compare digests, which catches corruption in transit and *not* tampering — an
+  attacker who rewrites a bundle rewrites its digests too. Named `check_digests_only` so that cannot
+  be misread.
+- **Exit 2 is never a refusal.** An unreadable file or an unusable attestation is "could not check".
+  Reporting those as 1 would tell a reviewer their artifact had been tampered with, and tell a
+  pipeline to raise a security incident over a bad path.
+
+#### Fixed
+
+- **`lore attest verify` exited 1 on an unreadable file** in the first cut of this change — the
+  `anyhow` path turns any returned error into exit 1, which collapses "could not check" into "this
+  evidence is not what it claims". Caught by the test that asserts the code is exactly 2.
+
+### Need-to-know scoping, filtered before ranking
+
+**Need-to-know scoping, filtered before ranking.** Recall can now be run through a *lens* — a
+visibility filter threaded into candidate generation and into the score components themselves, not
+applied to the results afterwards.
+
+#### Added
+
+- **`lens::Lens`** and **`ask::recall_with_lens`**. A lens grants a set of scopes, read from a node's
+  `scope` attribute (an attribute rather than a new field, so a graph exported from a scoped
+  deployment stays readable by one that has never heard of scopes).
+
+  `Unscoped::Visible` is the default, because every graph in existence is unlabelled and the
+  alternative shows such a caller nothing. `hiding_unscoped()` is the closed policy for a deployment
+  that has labelled its graph and wants anything unlabelled to fail closed. Scope matching is exact
+  and case-sensitive: `payments` must not grant `payments-legal`, because the wider grant is the one
+  nobody notices.
+
+#### Why a post-filter is not the same thing
+
+Dropping forbidden rows from the final list is the obvious implementation, and it leaks in four ways
+that have nothing to do with the rows returned:
+
+1. **Top-k slots.** A forbidden node that out-scores a permitted one consumes a slot; filter
+   afterwards and the caller silently gets `k-1` rows.
+2. **Graph expansion.** Recall expands its strongest seeds one hop, so a forbidden seed pulls in
+   permitted neighbours nothing else would have surfaced — and their scores are derived from the
+   forbidden seed's.
+3. **Centrality.** The prior is `ln(1+degree)`, and degree counted edges to nodes the caller cannot
+   see. Two callers reading the same permitted decision got different scores for it, and the
+   difference measured how much hidden material links to it. `MemGraph::degree_where` fixes it.
+4. **Corpus statistics.** BM25's IDF is a function of the document count and per-term document
+   frequency, and its length normalisation divides by the corpus average. All three ranged over
+   every node, so a permitted node's score encoded the shape of the forbidden corpus.
+
+(3) and (4) are the ones a post-filter cannot repair at all: by the time it runs, the surviving
+number is already wrong.
+
+- **The freshness redirect never hands back a hidden superseder.** Recall redirects a superseded node
+  to the decision that replaced it, and it is the *superseder's content* that gets returned — the
+  most direct leak available. When the replacement is hidden the original stands, un-redirected. That
+  has a cost worth naming: such a caller can act on a decision that has since been replaced.
+  Withholding the original instead would hide a memory they are entitled to in order to conceal one
+  they are not, which is a worse trade. Need-to-know means some callers hold a staler picture, not
+  none.
+
+- **The candidate pool widens under a restricted lens.** The pool is filled from the index and *then*
+  filtered, so hidden vectors occupy slots in it and a caller whose nearest neighbours are all
+  invisible would get few candidates even with permitted material just below. Widening does not
+  eliminate that — the pool is finite, and in the worst case every vector in it is hidden, which
+  scoping cannot fix and this does not pretend to.
+
+#### The free tool pays nothing
+
+`Lens::unrestricted()` is the default everywhere, `recall_with_plan` delegates to it, and every
+filter short-circuits on a bool — so the local single-user read runs the code it always did, with no
+set lookups and no second degree walk. A test asserts the two entry points return byte-identical
+scores.
+
+#### Tests
+
+`tests/scoping.rs` states the property as a **differential against a graph the hidden node was never
+in**, rather than as "the two lenses agree on the rows they share" — which is weaker and is *false*
+by design, since a privileged caller's centrality prior legitimately counts the hidden node's edges.
+Each of the two score fixes was reverted in turn to confirm the differential catches it.
+
+### Retention
+
+**Retention.** Deletion is the primitive (below); this is the policy over it. Contractual
+retention — "memory older than N months is deleted" — needs a scheduled, reproducible sweep rather
+than someone running `lore forget` in a loop.
+
+#### Added
+
+- **`lore retention --max-age-days N`** and the `retention` module behind it. Plans first, sweeps
+  second: `--dry-run` reads from a read-only snapshot so inspecting never takes the write lock, and
+  a real sweep requires `--yes`, exactly like `lore forget`.
+
+- **`--clock held|content`, because "older than N days" is two different rules.** A node carries
+  unrelated times, a distinction `Node` already documented: `ingested_ms` is when this store wrote
+  it, `last_updated_ms` is when the thing it describes happened. They disagree whenever an old
+  transcript is indexed late — held for a day, describing something from last year.
+
+  A contractual clause almost always means how long we have **held** the data ("deleted twelve
+  months after receipt"), so `held` is the default. `content` is the literal reading of "delete
+  memory about anything older than a year", and it has a consequence worth knowing before choosing
+  it: indexing an old transcript can make it immediately expired, so the sweep removes memory the
+  same day it was learned. Picking one silently is the kind of thing discovered in a deal, so the
+  policy names its clock and the CLI prints which one it used.
+
+- **Hand-written notes are spared by default.** A derived node is re-created by `lore index --full`
+  over the same transcript; a note is the one class **nothing can rebuild**. Sweeping those on a
+  schedule destroys the only copy, so it takes `--include-notes`, and the CLI reports how many were
+  skipped rather than leaving an operator to assume a sweep was exhaustive.
+
+- **Nodes of unknowable age are kept, and counted.** A row written before `ingested_ms` existed can
+  have no computable age. Both answers are wrong in a different direction — keeping risks holding
+  data past a limit, sweeping risks deleting memory well inside it — so neither is silent: the
+  default keeps them and reports the count, and `--sweep-undated` is the explicit other choice.
+  Note that `ingested_ms: 0` means "written before this field existed", not "written at the epoch";
+  reading it as a timestamp would make every legacy row infinitely old and sweep the lot.
+
+- **`--kind` filters the sweep**, because retention is rarely uniform: transcripts may age out while
+  the code graph, a derived view of a repo that still exists, need not. An unknown kind is an error
+  rather than an ignored argument — silently dropping the filter would widen the sweep to every
+  kind, which is the opposite of what was asked and is destructive.
+
+- **`NodeKind::ALL` and `NodeKind::from_tag`** — the inverse of `tag()`, defined *through* it so the
+  two cannot drift, with an exhaustive match that fails to compile if a variant is added without
+  being registered.
+
+#### What a sweep does not do, stated rather than discovered
+
+- **It does not cascade.** Each node is judged on its own age, so sweeping a session whose turns are
+  newer leaves those turns without their session edge. That is not corruption — an edge is live iff
+  both endpoints are — and it is the honest reading of an age rule. Deleting a whole subtree is
+  *scope teardown*, a different operation keyed on provenance, and it is not this.
+- **It does not reach exports.** A bundle already written is a copy. Deletion governs the system of
+  record; `lore retention` says so where an operator meets it rather than letting them infer that a
+  sweep recalled anything.
+- **A plan is reproducible byte for byte** — expired ids are sorted, because `nodes` is a `HashMap`
+  whose iteration order is reseeded per process, and a retention report an auditor cannot re-derive
+  is not evidence.
+- **A sweep that removes nothing writes nothing.** A scheduled job runs on a timer and most runs
+  have nothing to do; if each took the write lock, retention would cost most when it was working.
+
+### Deletion
+
+**Deletion.** The first Year-1 substrate item (`STRATEGY-2026-2029.md` C2): memory can now be
+removed — permanently, from every structure that could bring it back. This is the architectural
+prerequisite the three-year plan calls out, not a feature: retention sweeps, erasure requests and
+deletion receipts all sit on top of it, and until now the graph was append-only by construction.
+
+It also closes an existing bug-class with no previous remedy: **a secret that slipped past
+redaction could not be removed from a graph at all.**
+
+#### Added
+
+- **`Store::forget(id)`** and **`lore forget <id>`** — drop a node, its vector and its incident
+  edges, durably. `--dry-run` shows what would go (from a read-only snapshot, so it never takes the
+  write lock), and a real delete requires `--yes`.
+
+  The CLI says which kind of node it is, because the two cases differ in a way that matters: a
+  hand-written note is **irreplaceable** (no re-index can rebuild it), while a derived node will be
+  **re-created** by `lore index --full` over the same transcript. For a leaked secret, deleting here
+  is necessary and not sufficient — fix the source too. That limit is stated in the CLI output, in
+  the API docs and in OPERATIONS.md rather than left to be discovered.
+
+- **`MemGraph::forget_node`** — cleans all seven structures a node touches: `nodes`, the inverted
+  label index, `edge_keys`, `adj` (on *both* endpoints of each incident edge), the petgraph node,
+  the supersession map, and returns the incident edges so their durable rows go too. An edge row
+  names a `from` and a `to`, so an edge touching a forgotten node is still that node's data.
+
+- **`MemGraph::live_edges()`** — the rule that keeps a forgotten node from leaking through a bulk
+  `edges` scan: **an edge is live iff both of its endpoints are.** Both checkpoint paths apply it,
+  the incremental one and the full rewrite. The full rewrite is the easy one to miss: `edges` is
+  never compacted, so a `lore index --full` that iterated it raw would write the dropped entries
+  back, and the tombstones that removed them belong to the session that did the forgetting. A
+  reopen hides the damage — rehydration refuses an edge with a missing endpoint — so memory reads
+  correctly while the bytes on disk contradict `ARCHITECTURE.md` §9.2. `tests/forget.rs` reads the
+  raw `edges` table rather than the rehydrated graph, because that claim is about the bytes.
+
+- **`VectorIndex::remove`**, with genuinely different implementations per backend. Brute force
+  `swap_remove`s and fixes up the moved entry's slot, so the memory is reclaimed. HNSW *cannot*
+  remove a slot — its neighbour lists reference slots by index — so it zeroes the vector and records
+  the slot as deleted; search skips it and the checkpoint never writes it. **Zeroing is what makes
+  that an erasure rather than a filter**: a soft delete that left the floats in place would satisfy
+  search but not the reason anyone asked to delete them.
+
+  A rebuild is the one place the slot *can* be reclaimed, because the index is constructed from
+  scratch — so HNSW's rebuild now skips the deleted slots, making it a compaction. That is also the
+  only correct behaviour: a rebuild that re-inserted every entry would bring each forgotten id back
+  as a *live* one holding a zeroed vector, reachable from `search` and written to the vector table
+  by the next checkpoint. The trigger says nothing about deletion — upserting an existing id with a
+  changed vector (a re-embed, or a carried vector from a merge) rebuilds the graph — which is
+  exactly why the first round of deletion tests walked past it.
+
+- **`tests/forget.rs`** — the gate `STRATEGY-2026-2029.md` §5 gate 6 demands: delete → checkpoint →
+  **reopen** → still gone, asserted against the node table, the vector table, the incident edges,
+  the label index, the adjacency index and recall itself. Plus a crash case (forget, no checkpoint,
+  reopen) and a test that a post-delete no-op checkpoint is still free. Green under the default
+  build **and** `--features index-hnsw`.
+
+#### Changed
+
+- **The delta checkpoint can now delete.** `Dirty` carries `deleted_nodes` / `deleted_edges`, and
+  `save()` issues `remove()` for them in the same write transaction as the inserts, *after* them —
+  so a key both written and forgotten in one session ends up gone. `Dirty::is_empty` counts them, or
+  a checkpoint whose only work is deletion would not run and the rows would stay.
+- **`Dirty::clear` clears them too.** Left behind, `is_empty()` never returns true again and every
+  later no-op refresh opens a write transaction — quietly costing the "a refresh that changed
+  nothing is free" property that makes `lore index` viable from a hook. Pinned by a test.
+- **`WalRecord::Forget`** (WAL tag 3) — deletion is a journalled record because a kill between the
+  memory mutation and the checkpoint would otherwise replay the original insert and resurrect the
+  node. An older binary reading a newer WAL returns `None` for the tag, which replay counts as an
+  unreadable record rather than silently dropping a deletion.
+- A dirty edge index whose endpoint has since been forgotten is skipped at write time rather than
+  written, which is the same live-edge rule applied at the durable boundary.
+- `VectorIndex::entries()` returns an iterator of references rather than a slice, so the HNSW
+  backend can filter forgotten slots. Still zero-copy — nothing clones a vector.
+
+#### Fixed
+
+- **A closed stdout reader is no longer a panic.** Piping any `println!`-heavy subcommand into a
+  reader that exits first — `lore intent status | head -3`, `lore ask … | head -2`,
+  `lore context --repo . | head -5`, a `less` quit on the first page — printed
+  `failed printing to stdout: Broken pipe (os error 32)`, a full backtrace and a non-zero exit.
+  Rust sets `SIGPIPE` to `SIG_IGN` before `main`, so the write returns `EPIPE` and `println!`
+  panics on it; nothing was wrong with loregraph, but it read like a crash in it.
+
+  Fixed once at the process boundary, not per subcommand: the new **`lore::out`** module writes
+  human output through a locked `io::stdout()` and *classifies* the error instead of panicking.
+  The first `BrokenPipe` latches stdout closed — later writes are no-ops — and `main`, now
+  returning `ExitCode`, exits **0** silently, the way `head` itself does. A stdout error that is
+  *not* a closed pipe is still reported on stderr and still exits non-zero, and a real command
+  error still prints `Error: …` exactly as `fn main() -> anyhow::Result<()>` did.
+
+  **Not** the other available fix: restoring the default disposition with
+  `libc::signal(SIGPIPE, SIG_DFL)` would add `libc` — a C-bindings crate — to the default build,
+  against the ZERO ML / network / C dependency invariant (PLAN.md §7). The dependency posture is
+  worth more than the shorter patch. **No new dependency; no subcommand's normal output changed.**
+
+  `lore mcp` keeps its stdout behaviour unchanged (there stdout is the JSON-RPC transport, owned
+  by rmcp), as does `lore export`'s bundle writer; a closed reader on either still exits 0, via
+  `out::is_broken_pipe` on the error that surfaces. Pinned by `tests/broken_pipe.rs`, which hands
+  the real binary a pipe whose read end is already closed, and by unit tests in `src/out.rs`.
+
+#### Notes on posture
+
+- **Deletion is the primitive the rest builds on.** Retention sweeps (above) and the deletion
+  receipts in `ee` sit on top of it; this part describes the primitive alone.
+- **Deletion governs this store.** It does not reach a transcript on disk, a repo in git, or a
+  bundle someone already holds — the same honesty the bundle manifest carries about exports being
+  copies.
+
+## [0.2.0] — 2026-09-22
+
+> **Tagged via a release candidate.** `loregraph-oss-v0.2.0-rc.1` went first — on purpose: the
+> previous tag was `loregraph-oss-v0.1.0` (0.1.1 shipped without one), so the release pipeline had
+> not been exercised for two versions, and the workflow gates crates.io and the Homebrew formula on
+> non-pre-release tags. Both syncs ran green: `v0.2.0` followed on the same commit, and 0.2.0 is on
+> crates.io and in the Homebrew formula.
 
 The **judgment seam**: recall can now be ranked for the *kind of question being asked*, and the
 classification behind that can come from a locally-trained head or from an external typed-judgment
@@ -197,7 +684,7 @@ dependency graph of the default build. Routing is **opt-in** until its recall@k 
 without hand-labelling), `J5` evidence re-ranking via a `score` fan-out, `J6` a `noul` gate in
 front of the `byo-llm` extractor, and `J7` the measurement that gates routing-on-by-default.
 
-## [0.1.1] — 2026-09-20
+## [0.1.1] — 2026-06-30
 
 The PoC/MVP core slice: Claude Code · Codex · aider transcript ingest, repo crunch with
 commit provenance, the redb + WAL durable graph, the embedded canvas, the stdio MCP memory

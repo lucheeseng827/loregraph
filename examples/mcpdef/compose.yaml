@@ -1,0 +1,35 @@
+# One loregraph memory, shared by a team's agents over HTTP, with MCPdef in
+# front: it passes on the recall tools, refuses the one that writes, and keeps a
+# hash-chained record of every call.
+#
+# With this file, the Dockerfile and mcpdef.compose.toml in your project:
+#   1. lore index --sessions ~/.claude/projects --repo . --data-dir ./lore-data
+#      (or set LORE_DATA to a graph you already keep, such as $PWD/.lore)
+#   2. docker compose up -d --build
+#   3. claude mcp add --transport http loregraph http://127.0.0.1:7878/mcp
+#
+# The graph is mounted read-only. The writer stays where the transcripts are,
+# `lore watch` on the host, and the server here takes up what it writes, as
+# loregraph's "several agents against one memory" setup runs it.
+#
+# What the agents asked, and what MCPdef decided:
+#   docker compose exec mcpdef mcpdef audit tail --path /var/lib/mcpdef/audit.log
+#   docker compose exec mcpdef mcpdef audit verify --path /var/lib/mcpdef/audit.log
+#
+# The port is published on this machine's loopback alone. To serve other
+# machines, give MCPdef TLS and [gateway.auth] first: see its docs/CONFIG.md.
+services:
+  mcpdef:
+    build: .
+    image: loregraph-mcpdef:local
+    command: ["run", "--http", "--config", "/etc/mcpdef/mcpdef.toml"]
+    ports:
+      - "127.0.0.1:7878:7878"
+    volumes:
+      - ./mcpdef.compose.toml:/etc/mcpdef/mcpdef.toml:ro
+      - ${LORE_DATA:-./lore-data}:/var/lib/lore:ro
+      - mcpdef-audit:/var/lib/mcpdef
+    restart: unless-stopped
+
+volumes:
+  mcpdef-audit:

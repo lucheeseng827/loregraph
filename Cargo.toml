@@ -9,7 +9,7 @@ panic = "unwind"
 
 [package]
 name = "loregraph"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "loregraph — memory knowledge-graph for AI coding-agent sessions + repos (single binary). PoC: Claude Code chat ingest + repo crunch + graph + canvas."
@@ -53,6 +53,8 @@ thiserror = "2"                                       # library error types
 serde = { version = "1", features = ["derive"] }      # node/edge/session model derives
 serde_json = "1"                                      # JSONL transcripts + wire JSON + snapshot store
 blake3 = "1"                                          # content-addressed node ids + dedup + redaction hashes
+# Detached evidence signatures — optional, only with `--features attest`. Pure-Rust curve25519.
+ed25519-dalek = { version = "2", optional = true }
 crc32fast = "1"                                       # per-record WAL checksum (torn/corrupt-tail detection)
 redb = "4.1"                                           # durable graph store (pure-Rust ACID, crash-safe txns); matches evald
 chrono = { version = "0.4", features = ["serde"] }    # transcript timestamps -> millis, timeline
@@ -114,6 +116,18 @@ tokenizers = { version = "0.21", default-features = false, features = ["onig"], 
 # (rmcp is now ACTIVE above, optional behind `mcp` — stdio default; streamable-http is planned.)
 # rusqlite/libsql            # Cursor/Cline `state.vscdb` reader (feature `cursor`)
 #
+# --- UNIX ONLY: the daemon's socket must be owner-only at creation ------------------------------
+# Two syscalls std does not expose: `umask`, so `bind` creates the socket 0600 rather than chmod-ing
+# it a moment later, and `flock`, so two daemons starting at once cannot both reclaim one stale
+# socket. Already in the tree via tokio, so this costs no extra compilation.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# The boundary test spawns the daemon under a deliberately permissive umask and catches the socket's
+# mode the instant it appears, which needs `umask` in the child via `pre_exec`.
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 [features]
 # The agent-facing MCP memory server (stdio). Opt-in: pulls rmcp + schemars.
 mcp = ["dep:rmcp", "dep:schemars"]
@@ -134,6 +148,14 @@ typesafe = ["systemone"]
 # force is the recall oracle and exact at PoC scale. A gate test pins recall@1 >= 0.98 vs the
 # oracle at the 256-dim embedding width.
 index-hnsw = []
+# Signed evidence export (C4): detached Ed25519 attestations over a bundle. Opt-in, because a local
+# single-user install should not carry a signature library it never calls — `STRATEGY` gate 9. Pure
+# Rust (curve25519, no C), so the air-gap promise is intact when it IS enabled.
+#
+# Verification deliberately lives in THIS crate, not the paid one: gate 7 requires the verifier to
+# run without network and without the commercial layer, because an artifact only the vendor can
+# check is not evidence.
+attest = ["dep:ed25519-dalek"]
 # PLANNED (later phases; intentionally NOT wired yet):
 # treesitter = []   # precise symbols/refs via tree-sitter (the ONLY C dep — off by default, musl care)
 # usearch    = []   # alt at-scale ANN (C++ — off by default)

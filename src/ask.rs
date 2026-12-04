@@ -125,6 +125,23 @@ pub fn recall(store: &Store, query: &str, k: usize) -> RecallResult {
     recall_with_plan(store, query, k, &RetrievalPlan::baseline())
 }
 
+/// [`recall`], with the clock the **recency** signal is measured against supplied explicitly.
+///
+/// Exists for one caller: [`crate::context`], which must produce a pack that is byte-identical
+/// whenever the graph is unchanged, so that a brief is safe to use as a cached prompt prefix.
+/// A wall-clock `now` makes the blended score `w.semantic * sem + w.recency * rec` drift — every
+/// `rec` decays by the same factor, which shrinks the recency term's contribution relative to the
+/// semantic one, so two near-tied candidates can swap places purely because time passed. Rare,
+/// but it is a real wall-clock dependence and it is the caller's to remove, not to hope about.
+///
+/// **Live query paths keep the wall clock** ([`recall`], `lore ask`, `memory.search`,
+/// `GET /v1/search`): asking "what is recent" at 09:00 and at 17:00 *should* be able to differ.
+/// It is only the continuity pack that wants a clock tied to the memory rather than to the
+/// question.
+pub fn recall_at(store: &Store, query: &str, k: usize, now_ms: i64) -> RecallResult {
+    recall_with_plan_at(store, query, k, &RetrievalPlan::baseline(), now_ms)
+}
+
 /// [`recall`], but scored with an explicit [`RetrievalPlan`].
 ///
 /// The plan supplies the fusion weights, the candidate-pool size, how many seeds get expanded,
@@ -136,6 +153,61 @@ pub fn recall_with_plan(
     query: &str,
     k: usize,
     plan: &RetrievalPlan,
+) -> RecallResult {
+    recall_with_lens(store, query, k, plan, &crate::lens::Lens::unrestricted())
+}
+
+/// [`recall_with_plan`], against an explicit clock. See [`recall_at`] for why that is a knob.
+pub fn recall_with_plan_at(
+    store: &Store,
+    query: &str,
+    k: usize,
+    plan: &RetrievalPlan,
+    now: i64,
+) -> RecallResult {
+    recall_with_lens_at(store, query, k, plan, now, &crate::lens::Lens::unrestricted())
+}
+
+/// [`recall_with_plan`], restricted to what `lens` can see — and restricted **before** ranking.
+///
+/// `STRATEGY-2026-2029.md` C3 requires that "a redacted result never influences a score it should
+/// not", which is a stronger claim than "forbidden rows are not returned". A node the lens hides
+/// must not:
+///
+/// - occupy a top-k slot,
+/// - seed the one-hop graph expansion, or be pulled in by it,
+/// - contribute to any other node's centrality prior, or
+/// - contribute to the BM25 corpus statistics (document frequency, average length)
+///
+/// The last two are why this is threaded rather than bolted on: by the time a post-filter runs, the
+/// surviving scores are already functions of the hidden corpus. `tests/scoping.rs` holds the
+/// property directly — the same query through two lenses must give the permitted rows identical
+/// scores.
+///
+/// An unrestricted lens takes the same path it always did; see [`crate::lens`] on gate 9.
+pub fn recall_with_lens(
+    store: &Store,
+    query: &str,
+    k: usize,
+    plan: &RetrievalPlan,
+    lens: &crate::lens::Lens,
+) -> RecallResult {
+    recall_with_lens_at(store, query, k, plan, chrono::Utc::now().timestamp_millis(), lens)
+}
+
+/// [`recall_with_lens`], against an explicit clock — the one body the other five delegate to.
+///
+/// The two dimensions compose rather than multiply: `lens` decides **what may be scored at all**
+/// (before ranking, per the note above), `now` decides **what recency is measured against**. Every
+/// other entry point here is one of those two fixed to its default — an unrestricted lens, or the
+/// wall clock — so there is exactly one copy of the ranking logic.
+pub fn recall_with_lens_at(
+    store: &Store,
+    query: &str,
+    k: usize,
+    plan: &RetrievalPlan,
+    now: i64,
+    lens: &crate::lens::Lens,
 ) -> RecallResult {
     use std::collections::HashMap;
 
@@ -156,7 +228,6 @@ pub fn recall_with_plan(
     let have_index = !store.index.is_empty();
     if have_index {
         let qv = store.embed_query(query);
-        let now = chrono::Utc::now().timestamp_millis();
         // id -> (score, why). Keep the highest score; semantic beats graph on ties.
         let mut scored: HashMap<NodeId, (f32, &'static str)> = HashMap::new();
         let bump = |m: &mut HashMap<NodeId, (f32, &'static str)>, id: NodeId, s: f32, why| {
@@ -173,12 +244,27 @@ pub fn recall_with_plan(
         // the `is_semantic_memory` filter drops, so value nodes can sit deep in the cosine
         // ranking. BruteForce scans every vector regardless, so a larger pool is ~free.
         // saturating_mul guards against overflow on a large k.
-        let semantic_pool = plan.pool(k);
+        // Under a restricted lens, widen the pool. The pool is drawn from the index and *then*
+        // filtered, so hidden vectors consume slots in it: a caller whose top-`pool` neighbours are
+        // all invisible gets few candidates, or none, even though permitted material sits just
+        // below. Widening does not eliminate that — the pool is finite and in the worst case every
+        // vector in it is hidden, which scoping cannot fix and this does not pretend to — but it
+        // makes the common case behave, and it costs nothing on the unrestricted path.
+        let semantic_pool = if lens.is_unrestricted() {
+            plan.pool(k)
+        } else {
+            plan.pool(k).saturating_mul(SCOPED_POOL_WIDENING)
+        };
         for (id, sem) in store.index.search(&qv, semantic_pool) {
             if sem <= 0.01 {
                 continue;
             }
             let Some(n) = store.graph.get(id) else { continue };
+            // Hidden nodes never enter `scored`, so they cannot take a top-k slot, and — because
+            // the seed list below is drawn from `scored` — cannot expand the graph either.
+            if !lens.can_see(n) {
+                continue;
+            }
             // Only value/chat nodes seed semantic recall; code atoms enter via the
             // graph hop below or the exact-match lexical step, never as a fuzzy semantic hit.
             if !is_semantic_memory(n.kind) {
@@ -186,7 +272,7 @@ pub fn recall_with_plan(
             }
             let rec = recency_boost(now, n.last_updated_ms);
             let s = (w.semantic * sem + w.recency * rec) * kw(n.kind)
-                + centrality_prior(store, id, w.centrality);
+                + centrality_prior(store, id, w.centrality, lens);
             bump(&mut scored, id, s, "semantic");
         }
 
@@ -208,9 +294,12 @@ pub fn recall_with_plan(
                 if nb.id == sid {
                     continue;
                 }
+                if !lens.can_see(&nb) {
+                    continue;
+                }
                 let rec = recency_boost(now, nb.last_updated_ms);
                 let s = (w.graph_seed * sscore + w.graph_recency * rec) * kw(nb.kind)
-                    + centrality_prior(store, nb.id, w.centrality);
+                    + centrality_prior(store, nb.id, w.centrality, lens);
                 bump(&mut scored, nb.id, s, "graph");
             }
         }
@@ -232,26 +321,38 @@ pub fn recall_with_plan(
         lexical.dedup(); // one node can carry several query terms
         for id in lexical {
             let Some(n) = store.graph.get(id) else { continue };
+            if !lens.can_see(n) {
+                continue;
+            }
             if is_semantic_memory(n.kind) {
                 continue; // already covered by semantic seed pass
             }
             let rec = recency_boost(now, n.last_updated_ms);
             let s = (w.lexical_base + w.lexical_recency * rec) * kw(n.kind)
-                + centrality_prior(store, n.id, w.centrality);
+                + centrality_prior(store, n.id, w.centrality, lens);
             bump(&mut scored, n.id, s, "lexical");
         }
 
         if !scored.is_empty() {
-            return finalize(store, scored, k, query, false, plan);
+            return finalize(store, scored, k, query, false, plan, lens);
         }
     }
 
     // Lexical fallback (no usable vector index / no hits from the indexed path): BM25 over
     // node text — IDF-weighted + length-normalized, so rare query terms matter and a long
     // node body doesn't win on sheer length (R3, PLAN.md §5.3).
-    let scored = bm25_scored(store, &tokens_lc, plan);
-    finalize(store, scored, k, query, !have_index, plan)
+    let scored = bm25_scored(store, &tokens_lc, plan, lens);
+    finalize(store, scored, k, query, !have_index, plan, lens)
 }
+
+/// How much wider the semantic candidate pool is when a lens restricts what may be seen.
+///
+/// Hidden vectors still occupy the pool — it is filled from the index and filtered afterwards — so
+/// without this a scoped caller's recall quietly degrades whenever the nearest neighbours are
+/// material they may not see. Four is a judgement, not a derivation: it is enough that a scope
+/// holding a quarter of the graph still fills `k`, and small enough that the brute-force backend's
+/// scan (which reads every vector regardless) is unaffected.
+const SCOPED_POOL_WIDENING: usize = 4;
 
 /// Centrality prior — applied ONLY to value nodes (`Decision`/`Implementation`). For those,
 /// a high degree means the decision shaped many files / was reached across many sessions: a
@@ -264,13 +365,23 @@ pub fn recall_with_plan(
 /// [`crate::intent::FusionWeights::BASELINE`], the single source of truth for every scoring
 /// coefficient; a plan may raise it (a decision query wants hubs) or zero it (a timeline query
 /// must not mistake a hub for something recent).
-fn centrality_prior(store: &Store, id: NodeId, weight: f32) -> f32 {
+fn centrality_prior(store: &Store, id: NodeId, weight: f32, lens: &crate::lens::Lens) -> f32 {
     if weight == 0.0 {
         return 0.0;
     }
     match store.graph.get(id).map(|n| n.kind) {
         Some(NodeKind::Decision | NodeKind::Implementation) => {
-            (store.graph.degree(id) as f32).ln_1p() * weight
+            // Degree over *visible* neighbours only. A plain count would make this prior a
+            // measurement of the hidden graph: two callers reading the same permitted decision
+            // would see different scores for it, and the gap would say how much they cannot see
+            // links to it. The unrestricted path short-circuits to the plain count, so the local
+            // single-user read does not pay for the second walk.
+            let degree = if lens.is_unrestricted() {
+                store.graph.degree(id)
+            } else {
+                store.graph.degree_where(id, |n| lens.can_see(n))
+            };
+            (degree as f32).ln_1p() * weight
         }
         _ => 0.0,
     }
@@ -287,12 +398,22 @@ fn finalize(
     query: &str,
     degraded: bool,
     plan: &RetrievalPlan,
+    lens: &crate::lens::Lens,
 ) -> RecallResult {
     use std::collections::HashMap;
     let mut fresh: HashMap<NodeId, (f32, &'static str)> = HashMap::with_capacity(scored.len());
     for (id, (s, why)) in scored {
+        // The freshness redirect (R4) must not hand back a node the lens hides — that would be the
+        // most direct leak of all, since the *content* of the superseder is what gets returned.
+        //
+        // When the superseder is hidden the original stands, un-redirected. That is deliberate and
+        // it has a cost worth naming: this caller can act on a decision that has since been
+        // replaced. The alternative — returning nothing — withholds a memory they are entitled to
+        // in order to hide one they are not, which is a worse trade. Need-to-know means some
+        // callers hold a staler picture; it does not mean they hold none.
         let (target, why2) = match store.graph.superseder_of(id) {
-            Some(sup) => (sup, "supersedes"),
+            Some(sup) if lens.can_see_id(&store.graph, sup) => (sup, "supersedes"),
+            Some(_) => (id, why),
             None => (id, why),
         };
         fresh
@@ -350,6 +471,7 @@ fn bm25_scored(
     store: &Store,
     query_tokens: &[String],
     plan: &RetrievalPlan,
+    lens: &crate::lens::Lens,
 ) -> std::collections::HashMap<NodeId, (f32, &'static str)> {
     use std::collections::HashMap;
     const K1: f32 = 1.2;
@@ -374,7 +496,17 @@ fn bm25_scored(
     let mut docs: Vec<Doc> = Vec::new();
     let mut df = vec![0usize; qterms.len()];
     let mut total_len = 0usize;
+    // The corpus IS the visible corpus. `idf` is a function of `n_docs` and the per-term document
+    // frequency, and the length normalisation divides by the corpus average — so counting hidden
+    // nodes here would make every permitted node's score encode the shape of the material the
+    // caller may not see. This is the leak a post-filter cannot repair, because by then the number
+    // is already wrong.
+    let mut n_visible = 0usize;
     for n in store.graph.nodes.values() {
+        if !lens.can_see(n) {
+            continue;
+        }
+        n_visible += 1;
         let toks = lex_tokens(&format!("{} {}", n.label, n.body));
         let dl = toks.len();
         total_len += dl;
@@ -393,7 +525,7 @@ fn bm25_scored(
             docs.push(Doc { id: n.id, dl, tf, kind: n.kind });
         }
     }
-    let n_docs = store.graph.nodes.len().max(1) as f32;
+    let n_docs = n_visible.max(1) as f32;
     let avgdl = (total_len as f32 / n_docs).max(1.0);
 
     // Pass 2: BM25 score per matching doc.
@@ -410,7 +542,7 @@ fn bm25_scored(
             score += idf * (tf * (K1 + 1.0)) / denom;
         }
         let score = score * kind_weight(d.kind) * plan.kind_bias(d.kind)
-            + centrality_prior(store, d.id, plan.weights.centrality);
+            + centrality_prior(store, d.id, plan.weights.centrality, lens);
         if score > 0.0 {
             out.insert(d.id, (score, "lexical"));
         }
@@ -471,7 +603,12 @@ mod tests {
             .unwrap();
         // "kubernetes" appears in exactly one turn → BM25 must score that doc and not the
         // filler turn (which shares none of the query terms).
-        let scored = bm25_scored(&store, &["kubernetes".to_string()], &RetrievalPlan::baseline());
+        let scored = bm25_scored(
+            &store,
+            &["kubernetes".to_string()],
+            &RetrievalPlan::baseline(),
+            &crate::lens::Lens::unrestricted(),
+        );
         assert!(!scored.is_empty(), "the kubernetes turn is scored");
         let top = scored
             .iter()
@@ -594,6 +731,58 @@ mod tests {
         assert_eq!(res.routed_by.as_deref(), Some("explicit"));
         let v = serde_json::to_value(&res).unwrap();
         assert_eq!(v["intent"], "decision", "present once routing ran");
+    }
+
+    #[test]
+    fn the_recall_clock_is_a_real_input_so_the_context_pack_can_pin_it() {
+        // `recall_at` exists so `context::build` can rank the focus section against the graph's
+        // own clock instead of the wall clock, which is what makes a brief byte-identical until
+        // the memory moves. That is only worth anything if the parameter actually reaches the
+        // scoring: a clock that were quietly ignored would pass every stability test by
+        // accident, and drift the day someone put the wall clock back.
+        //
+        // Both clocks are chosen relative to the fixture's own content time, so this test never
+        // reads the real clock and cannot rot. That matters here more than usual - `sess()`
+        // stamps its turns at epoch 1000, so against a *present-day* clock every candidate is
+        // ~57 years old, `0.5^(age/30d)` underflows f32 to zero for any clock you pick, and the
+        // scores come out identical no matter what. A recency assertion has to be made in the
+        // neighbourhood of the data it is about.
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store
+            .ingest_session(&sess(
+                "s1",
+                &[
+                    (MessageKind::User, "how do we expose the gateway"),
+                    (MessageKind::Assistant, "we decided to use redb for the durable store"),
+                ],
+            ))
+            .unwrap();
+
+        let t0 = 1_000i64; // the fixture's turn timestamps
+        let sixty_days = 60 * 86_400_000i64; // two half-lives: boost 1.0 -> 0.25
+        let fresh = recall_at(&store, "durable store", 5, t0);
+        let aged = recall_at(&store, "durable store", 5, t0 + sixty_days);
+
+        assert!(!fresh.results.is_empty(), "the fixture has to recall something");
+        assert_eq!(
+            fresh.results.len(),
+            aged.results.len(),
+            "the clock re-scores candidates; it never changes which ones exist"
+        );
+        assert!(
+            fresh.results.iter().zip(aged.results.iter()).any(|(a, b)| a.score != b.score),
+            "the clock must reach the scoring, and it did not change a single score:\n{:?}\n{:?}",
+            fresh.results.iter().map(|r| r.score).collect::<Vec<_>>(),
+            aged.results.iter().map(|r| r.score).collect::<Vec<_>>()
+        );
+        assert!(
+            fresh.results[0].score > aged.results[0].score,
+            "and older memory must score lower, not merely differently"
+        );
+
+        // The default entry point still means "now", so every live query path is unchanged.
+        assert_eq!(recall(&store, "durable store", 5).results.len(), fresh.results.len());
     }
 
     #[test]

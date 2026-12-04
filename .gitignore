@@ -1,4 +1,6 @@
 /target
+# This crate is a workspace member; the root workspace owns the lock. The paid workspace is its
+# own, and keeps its own ignore file — this one is mirrored, and may not name that directory.
 Cargo.lock
 .lore/
 *.redb

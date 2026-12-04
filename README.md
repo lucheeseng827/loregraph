@@ -11,16 +11,33 @@ browsable by humans on a pan/zoom canvas and queryable by the agents
 themselves over MCP (read tools plus one append-only note), so nobody re-asks the
 model what was already decided.
 
-> **Status: early PoC — the core slice runs today.** `lore index` / `ask` / `context` /
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/lucheeseng827/loregraph?sort=semver)](https://github.com/lucheeseng827/loregraph/releases)
+[![crates.io](https://img.shields.io/crates/v/loregraph)](https://crates.io/crates/loregraph)
+[![Docker pulls](https://img.shields.io/docker/pulls/mancube/loregraph)](https://hub.docker.com/r/mancube/loregraph)
+[![Image size](https://img.shields.io/docker/image-size/mancube/loregraph?sort=semver&label=image)](https://hub.docker.com/r/mancube/loregraph)
+[![Platforms](https://img.shields.io/badge/platform-linux%20%7C%20macOS%20%7C%20windows-informational)](https://github.com/lucheeseng827/loregraph/releases)
+
+**Status: released.** The current release is **0.2.0** (2026-09-22). `main` is ahead of
+it: the tree is at 0.3.0, not released yet, so what `main` documents may not be in the
+release you install. Each tagged release publishes:
+- `lore` binaries: static-musl builds for Linux (`x86_64`, `aarch64`), macOS
+  (`x86_64`, Apple silicon) and Windows (`x86_64`), with a `SHA256SUMS`, on the
+  [release page](https://github.com/lucheeseng827/loregraph/releases);
+- the [`loregraph`](https://crates.io/crates/loregraph) crate on crates.io;
+- the Homebrew formula in this repository (`brew install lore`);
+- a distroless multi-arch image (`linux/amd64`, `linux/arm64`),
+  [`mancube/loregraph`](https://hub.docker.com/r/mancube/loregraph).
+
+> **The core slice runs today.** `lore index` / `ask` / `context` /
 > `serve` (canvas) / `watch` / `install-hooks` / `doctor` work now, and the MCP server ships
 > **in the released binaries** (see
-> [Quick start](#quick-start)). Still planned per [`PLAN.md`](./PLAN.md) (phases
-> PoC → MVP → Beta → GA): the aider / Cursor / OpenRouter connectors, the
-> Cytoscape/Sigma renderer tiers (the PoC canvas is a hand-rolled Canvas2D renderer),
-> and real local embeddings. Internals are in [`ARCHITECTURE.md`](./ARCHITECTURE.md). The brand
-> name `loregraph` (binary `lore`) is a **working title** pending a formal trademark +
-> crates.io + GitHub-org clearance check before any public mirror — we do not assert
-> availability. Last updated 2026-06-28.
+> [Quick start](#quick-start)). Still planned per
+> [`PLAN.md`](./PLAN.md) (phases PoC → MVP → Beta → GA): the Cursor / OpenRouter connectors
+> and the Cytoscape/Sigma renderer tiers (the PoC canvas is a hand-rolled Canvas2D renderer).
+> Internals are in [`ARCHITECTURE.md`](./ARCHITECTURE.md). The brand name `loregraph` (binary
+> `lore`) is in public use on crates.io and GitHub; a formal trademark clearance check is still
+> pending — we do not assert availability. Last updated 2026-09-24.
 
 ## What it is
 
@@ -249,6 +266,9 @@ LORE_INTENT_ROUTING=1 lore ask "the storage engine"
 #    `--probe` makes one real request and reports the model the server answered as. A local
 #    endpoint needs no credential and bypasses any HTTP_PROXY. Whatever you point it at, it
 #    degrades to the onboard head and then to cue phrases, so nothing it does can fail a recall.
+#    The protocol, the three question primitives and the degradation contract: docs/JEV.md.
+#    No server handy? examples/jev-tandem/ has a stdlib stub and a one-command walk-through
+#    that also wires the graph to an Anthropic / OpenAI call: docs/TANDEM.md.
 
 # 3d. hand the graph to someone else — or to another machine                ✅ new in 0.2.0
 lore export --out team.lorebundle --source "alice@acme"
@@ -273,6 +293,11 @@ lore mcp --data-dir .lore       # stdio MCP server: memory.context (start here) 
 #                                       "args": ["mcp", "--data-dir", ".lore"] } } }
 #    or:  claude mcp add loregraph -- lore mcp --data-dir .lore
 #    then the agent calls memory.recall_decision instead of re-asking the model.
+#
+#    Or with MCPdef in front: only the tools you list pass, and every call is recorded
+#    in a hash-chained ledger. examples/mcpdef/ has the config, and a compose file for one
+#    memory shared by a team's agents over HTTP:
+#      claude mcp add loregraph -- mcpdef run --config mcpdef.toml
 
 # 5. keep it fresh without remembering to                                 ✅ works today
 lore install-hooks --git        # a Claude Code SessionEnd hook + a git post-commit hook
@@ -362,6 +387,18 @@ Contributions are accepted under the Developer Certificate of Origin (a
   `LORE_*` env vars, connectors, cargo features, on-disk format/compat notes. *(public)*
 - [`docs/API.md`](./docs/API.md) — the `:7700` HTTP routes and the six MCP tools, with
   example calls and responses. *(public)*
+- [`docs/JEV.md`](./docs/JEV.md) — the System-1 judgment seam: Jev, `openjev`, `von` and
+  any other server on the shared `POST /v1/systemone` protocol — the three question
+  primitives, the degradation contract, configuration and troubleshooting. *(public)*
+- [`docs/TANDEM.md`](./docs/TANDEM.md) — running the graph alongside a System-1 judge and
+  a frontier model (Anthropic / OpenAI): getting Claude Code and Codex sessions in,
+  serving them back over MCP and the context cursor, and gating the expensive call.
+  Runnable in [`examples/jev-tandem/`](./examples/jev-tandem/). *(public)*
+- [`docs/EFFICIENCY.md`](./docs/EFFICIENCY.md) — the token/API cost model, measured: what
+  a recall hit, a brief, a judgment and a frontier call each cost, the six levers in
+  payoff order, and the quiet money-burners (a cache the brief's own header keeps
+  invalidating; `--full` with a BYO-LLM key set). Reproduce every figure on your own
+  graph with [`measure.py`](./examples/jev-tandem/measure.py). *(public)*
 - [`docs/OPERATIONS.md`](./docs/OPERATIONS.md) — ops runbook: the `--data-dir` state +
   crash-recovery semantics, backup (the graph is a derived artifact), upgrade,
   symptom-first troubleshooting, security posture. *(public)*

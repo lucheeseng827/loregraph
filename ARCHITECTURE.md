@@ -661,10 +661,22 @@ through `commit_mutations`, and seeded from WAL replay at open so crash-recovere
 not skipped). When nothing is dirty there is no write transaction at all, which is what makes a
 no-op refresh free enough to run from a hook.
 
-**Invariant: the delta checkpoint assumes an append-only graph.** A full rewrite implicitly
-drops whatever left memory; a delta rewrite does not. The first change that removes or merges
-nodes must land tombstones in the same commit, or deleted nodes survive in redb and reappear on
-the next rehydrate.
+**Invariant (closed in 0.3.0): the delta checkpoint no longer assumes an append-only graph.**
+A full rewrite implicitly drops whatever left memory; a delta rewrite does not — so a node that
+left memory used to keep its durable row and come back on the next rehydrate. `Dirty` now carries
+`deleted_nodes` / `deleted_edges`, and `save()` issues real `remove()` calls for them **in the same
+write transaction as the inserts**, after them, so a key both written and forgotten in one session
+ends up gone. Deletion is also a WAL record (`WalRecord::Forget`), because a kill between the
+memory mutation and the checkpoint would otherwise replay the *original insert* and resurrect what
+was deleted. `MemGraph::forget_node` cleans every derived structure — nodes, the inverted label
+index, `edge_keys`, `adj`, the petgraph node, and the supersession map — and returns the incident
+edges so their rows go too.
+
+`edges` itself is still never compacted: its indices are positions that `adj` and `Dirty` both
+hold, so removing an element would silently re-point every index past it. Dropped entries stay as
+dead weight, unreachable (both the node and every adjacency pointer to them are gone) and reclaimed
+by the next full re-index; `MemGraph::live_edges()` is the rule for bulk readers — **an edge is
+live iff both of its endpoints are.**
 
 ### 9.3 Process model — one writer, any number of snapshot readers
 

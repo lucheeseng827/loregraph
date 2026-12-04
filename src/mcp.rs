@@ -21,15 +21,15 @@ pub const TOOLS: &[(&str, &str)] = &[
 /// Entrypoint for `lore mcp` when built WITHOUT the `mcp` feature: explain the contract and
 /// how to query the same memory headlessly today.
 pub fn explain() {
-    println!("loregraph MCP server — build with `--features mcp` to run it over stdio (rmcp).");
-    println!("Tools the agent calls instead of re-prompting the model:");
+    crate::outln!("loregraph MCP server — build with `--features mcp` to run it over stdio (rmcp).");
+    crate::outln!("Tools the agent calls instead of re-prompting the model:");
     for (name, desc) in TOOLS {
-        println!("  • {name:<24} {desc}");
+        crate::outln!("  • {name:<24} {desc}");
     }
-    println!();
-    println!("Today, without the feature, query the same memory headlessly:");
-    println!("  lore ask \"what did we decide about <topic>\"");
-    println!("See PLAN.md §5 and ARCHITECTURE.md for the MCP surface + transports.");
+    crate::outln!();
+    crate::outln!("Today, without the feature, query the same memory headlessly:");
+    crate::outln!("  lore ask \"what did we decide about <topic>\"");
+    crate::outln!("See PLAN.md §5 and ARCHITECTURE.md for the MCP surface + transports.");
 }
 
 // ---------------------------------------------------------------------------

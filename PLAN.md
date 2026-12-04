@@ -7,9 +7,10 @@
 > stated once, the architecture, the data model, the connectors, the crate stack,
 > the build order, and the risks the design owns — honest about what is deferred.
 >
-> Status: **early PoC — core slice runs** (`index`/`ask`/`serve`/`mcp`/`doctor`; recall
-> quality R1–R4 + T1–T2 landed). Last updated 2026-06-29. See [`ARCHITECTURE.md`](./ARCHITECTURE.md)
-> §0 for the as-built vs design-target map.
+> Status: **MVP released (0.1.x); 0.2.0, the judgment seam, is current (2026-09-22)** — core
+> slice runs (`index`/`ask`/`serve`/`mcp`/`doctor`; recall quality R1–R4 + T1–T2 landed); the
+> tree is at 0.3.0, not yet released. Last updated 2026-12-04. See
+> [`ARCHITECTURE.md`](./ARCHITECTURE.md) §0 for the as-built vs design-target map.
 
 ## 0. The cut, stated once
 
@@ -682,12 +683,12 @@ Build steps:
    `tools/call` round-trip. Default build stays pure-Rust (rmcp is opt-in).
 7. axum API + canvas. ✅ (PoC Canvas2D renderer; Cytoscape/Sigma tiers per §6.)
 8. redaction + golden-fixture tests + release. ✅ redaction + tests; release packaging
-   **scaffolded** — hand-rolled (no cargo-dist): static-musl x86_64+aarch64 + macOS + Windows
+   **shipped** — hand-rolled (no cargo-dist): static-musl x86_64+aarch64 + macOS + Windows
    build matrix, GitHub release with `SHA256SUMS`, `cargo-binstall` metadata, a Homebrew formula
-   (repo-as-tap, auto-bumped), and a multi-arch distroless image to ghcr (`ops/release.yml` →
-   mirror `.github/workflows/release.yml`, `Dockerfile`, `Formula/lore.rb`). Pending: cut the
-   first real `v*` tag on the mirror to exercise it end-to-end (+ crates.io publish to light up
-   `cargo binstall`).
+   (repo-as-tap, auto-bumped), and a multi-arch distroless image on Docker Hub
+   (`ops/release.yml` → mirror `.github/workflows/release.yml`, `Dockerfile`, `Formula/lore.rb`).
+   The first real tag, `v0.1.1`, exercised it end to end, and `v0.2.0` did again; both are on
+   crates.io, which is what `cargo binstall` needed.
 9. **recall quality (§5.3):** R1 kind-aware scoring (now) + T1 distilled decisions + R3 BM25
    fallback + R4 full hybrid/supersession + T2 summary/body split — the no-ML half of the
    token-savings precondition.
