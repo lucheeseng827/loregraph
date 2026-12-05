@@ -2,28 +2,28 @@
 class Lore < Formula
   desc "Memory knowledge-graph for AI coding-agent sessions + repos (single binary)"
   homepage "https://github.com/lucheeseng827/loregraph"
-  version "0.2.0"
+  version "0.3.0"
   license "Apache-2.0"
 
   on_macos do
     on_arm do
       url "https://github.com/lucheeseng827/loregraph/releases/download/v#{version}/lore-aarch64-apple-darwin.tar.gz"
-      sha256 "187d94c0849f315bb7ca193b8202b4f16ed5f538d04a73bc86e62399183a95d5"
+      sha256 "6a76bb300eace7820691d6094cf2ed6247a6b1471e0ad85810874f98ad37eb0e"
     end
     on_intel do
       url "https://github.com/lucheeseng827/loregraph/releases/download/v#{version}/lore-x86_64-apple-darwin.tar.gz"
-      sha256 "39c561de5045e5639973988868b3ed6c8f98fe0a0f4af797882cb955989a94ca"
+      sha256 "ae676293fd0c5710df5437692c8bf2548d47f527bc95776f507a302216fc6c34"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/lucheeseng827/loregraph/releases/download/v#{version}/lore-aarch64-unknown-linux-musl.tar.gz"
-      sha256 "fe3fe40d7ec4f32bd95b5cfa5732c38b0d81439f4e43b49ddf6d3196961b0493"
+      sha256 "6a3b1581ed7afd19c4f34c24be56aed6144e9a17429c432b47594b957bf311c7"
     end
     on_intel do
       url "https://github.com/lucheeseng827/loregraph/releases/download/v#{version}/lore-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "f3831dbf654a4f285f99a6ee60ad4a95e89dd9a66cf9ebe54e9d0079d72289d4"
+      sha256 "239b75bcc3942ca806301b1ddc5563a14f1010aa06aa5a6c8c8339fdec1cfc27"
     end
   end
 
