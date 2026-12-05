@@ -119,17 +119,22 @@ fn parse(path: &Path, bytes: &[u8], resume: Option<&Resume>) -> SessionSlice {
     let mut commit = header.commit.clone();
     let mut connector_version = header.connector_version.clone();
     let mut started_at_ms = header.started_at_ms;
+    // Codex names the model on context records (`turn_context`, session metadata), not on each
+    // message, so the last one seen is the model of the assistant turns that follow. Not
+    // carried across a resume: a tail read learns it again at the next context record, and
+    // until then says nothing rather than repeating a model that may have been switched.
+    let mut current_model: Option<String> = None;
+
+    // Counted rather than silently dropped — see the Claude Code reader.
+    let mut unreadable_lines = 0usize;
 
     for line in lines {
-        let Ok(line) = std::str::from_utf8(line) else {
-            continue; // non-UTF-8 line: lenient, same as a torn one
-        };
-        let line = line.trim();
-        if line.is_empty() {
+        let Some(line) = super::line_text(line) else {
             continue;
-        }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue; // lenient: skip a torn/corrupt line, never fatal
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            unreadable_lines += 1; // lenient: skip a corrupt line, never fatal — but count it
+            continue;
         };
         // Era drift: some records nest the meat under `payload`, some are flat. Probe both.
         let null = serde_json::Value::Null;
@@ -156,6 +161,9 @@ fn parse(path: &Path, bytes: &[u8], resume: Option<&Resume>) -> SessionSlice {
         let ts_ms = probe_str(&v, payload, &["timestamp"]).and_then(parse_iso_ms);
         if started_at_ms.is_none() {
             started_at_ms = ts_ms;
+        }
+        if let Some(m) = probe_str(&v, payload, &["model"]).filter(|m| !m.trim().is_empty()) {
+            current_model = Some(m.trim().to_string());
         }
 
         // The record's logical type can sit on the envelope or the payload.
@@ -205,6 +213,7 @@ fn parse(path: &Path, bytes: &[u8], resume: Option<&Resume>) -> SessionSlice {
             text: text_buf,
             ts_ms,
             touched_files: touched,
+            model: (kind == MessageKind::Assistant).then(|| current_model.clone()).flatten(),
             raw: v,
         });
         next_index += 1;
@@ -220,6 +229,7 @@ fn parse(path: &Path, bytes: &[u8], resume: Option<&Resume>) -> SessionSlice {
             source_path: Some(path.display().to_string()),
             connector_version,
             turns,
+            unreadable_lines,
         },
         consumed,
         next_index,
@@ -353,5 +363,34 @@ mod tests {
         std::fs::write(&path, "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/x\"}}\n").unwrap();
         let s = Codex.read_session(&path).unwrap();
         assert_eq!(s.native_session_id, uuid, "the full UUID is the native id");
+    }
+
+    #[test]
+    fn assistant_turns_take_the_model_of_the_context_before_them() {
+        let mut f = tempfile::Builder::new().prefix("rollout-2026-").suffix(".jsonl").tempfile().unwrap();
+        writeln!(f, r#"{{"type":"response_item","payload":{{"type":"message","role":"assistant","content":"before any context"}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"turn_context","payload":{{"model":"gpt-5-codex"}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"response_item","payload":{{"type":"message","role":"user","content":"hello"}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"response_item","payload":{{"type":"message","role":"assistant","content":"hi"}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"turn_context","payload":{{"model":"gpt-5"}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"response_item","payload":{{"type":"message","role":"assistant","content":"switched"}}}}"#).unwrap();
+        f.flush().unwrap();
+
+        let s = Codex.read_session(f.path()).unwrap();
+        let said: Vec<(MessageKind, Option<&str>)> = s
+            .turns
+            .iter()
+            .filter(|t| matches!(t.kind, MessageKind::User | MessageKind::Assistant))
+            .map(|t| (t.kind, t.model.as_deref()))
+            .collect();
+        assert_eq!(
+            said,
+            vec![
+                (MessageKind::Assistant, None), // nothing had named a model yet
+                (MessageKind::User, None),
+                (MessageKind::Assistant, Some("gpt-5-codex")),
+                (MessageKind::Assistant, Some("gpt-5")),
+            ]
+        );
     }
 }

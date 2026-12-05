@@ -65,7 +65,7 @@ fn a_grown_transcript_is_tailed_and_an_unchanged_one_is_never_read_again() {
     {
         let mut store = Store::open(data.path()).unwrap();
         let first = store.feed(&ClaudeCode, &path, false, |_| {}).unwrap();
-        assert_eq!(first, FeedOutcome::Ingested { turns: 2, incremental: false });
+        assert_eq!(first, FeedOutcome::Ingested { turns: 2, incremental: false, unreadable: 0 });
         nodes_after_first = store.graph.node_count();
 
         // Nothing changed on disk: the second run must not parse, embed, or upsert anything.
@@ -98,7 +98,7 @@ fn a_grown_transcript_is_tailed_and_an_unchanged_one_is_never_read_again() {
         let third = store.feed(&ClaudeCode, &path, false, |_| {}).unwrap();
         assert_eq!(
             third,
-            FeedOutcome::Ingested { turns: 2, incremental: true },
+            FeedOutcome::Ingested { turns: 2, incremental: true, unreadable: 0 },
             "only the two new turns are parsed, not all four"
         );
 
@@ -121,7 +121,7 @@ fn a_grown_transcript_is_tailed_and_an_unchanged_one_is_never_read_again() {
         let before = store.graph.node_count();
         assert!(matches!(
             store.feed(&ClaudeCode, &path, true, |_| {}).unwrap(),
-            FeedOutcome::Ingested { turns: 4, incremental: false }
+            FeedOutcome::Ingested { turns: 4, incremental: false, unreadable: 0 }
         ));
         assert_eq!(store.graph.node_count(), before, "--full re-read adds nothing new");
     }
@@ -144,7 +144,7 @@ fn a_half_written_record_is_held_back_until_it_is_complete() {
     let outcome = store.feed(&ClaudeCode, &path, false, |_| {}).unwrap();
     assert_eq!(
         outcome,
-        FeedOutcome::Ingested { turns: 0, incremental: true },
+        FeedOutcome::Ingested { turns: 0, incremental: true, unreadable: 0 },
         "the partial record is not parsed"
     );
 
@@ -155,7 +155,7 @@ fn a_half_written_record_is_held_back_until_it_is_complete() {
         writeln!(f, "{}", &line[40..]).unwrap();
     }
     let outcome = store.feed(&ClaudeCode, &path, false, |_| {}).unwrap();
-    assert_eq!(outcome, FeedOutcome::Ingested { turns: 1, incremental: true });
+    assert_eq!(outcome, FeedOutcome::Ingested { turns: 1, incremental: true, unreadable: 0 });
 }
 
 #[test]

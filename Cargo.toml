@@ -9,7 +9,7 @@ panic = "unwind"
 
 [package]
 name = "loregraph"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "loregraph — memory knowledge-graph for AI coding-agent sessions + repos (single binary). PoC: Claude Code chat ingest + repo crunch + graph + canvas."
@@ -55,6 +55,10 @@ serde_json = "1"                                      # JSONL transcripts + wire
 blake3 = "1"                                          # content-addressed node ids + dedup + redaction hashes
 # Detached evidence signatures — optional, only with `--features attest`. Pure-Rust curve25519.
 ed25519-dalek = { version = "2", optional = true }
+# Bundle encryption to a recipient — optional, only with `--features encrypt`. The age format, so a
+# peer can decrypt with the standalone `age` tool as well as with `lore import`. Pure Rust.
+age = { version = "0.13", optional = true, default-features = false }   # pq recipients only: no ssh (rsa, RUSTSEC-2023-0071)
+getrandom = "0.3"                                     # the per-share key that keys every pseudonym (`scrub`)
 crc32fast = "1"                                       # per-record WAL checksum (torn/corrupt-tail detection)
 redb = "4.1"                                           # durable graph store (pure-Rust ACID, crash-safe txns); matches evald
 chrono = { version = "0.4", features = ["serde"] }    # transcript timestamps -> millis, timeline
@@ -156,6 +160,9 @@ index-hnsw = []
 # run without network and without the commercial layer, because an artifact only the vendor can
 # check is not evidence.
 attest = ["dep:ed25519-dalek"]
+# Encrypt a bundle to a recipient (`lore export --encrypt-to`) and decrypt one on import. The age
+# format (age-encryption.org/v1), post-quantum recipients (age1pq1…, X-Wing). Built into release binaries.
+encrypt = ["dep:age"]
 # PLANNED (later phases; intentionally NOT wired yet):
 # treesitter = []   # precise symbols/refs via tree-sitter (the ONLY C dep — off by default, musl care)
 # usearch    = []   # alt at-scale ANN (C++ — off by default)

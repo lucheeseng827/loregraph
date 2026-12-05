@@ -26,6 +26,7 @@ fn sess(id: &str, turns: &[(MessageKind, &str)]) -> CanonicalSession {
         started_at_ms: Some(1000),
         source_path: None,
         connector_version: None,
+        unreadable_lines: 0,
         turns: turns
             .iter()
             .enumerate()
@@ -35,6 +36,7 @@ fn sess(id: &str, turns: &[(MessageKind, &str)]) -> CanonicalSession {
                 text: t.to_string(),
                 ts_ms: Some(1000 + i as i64),
                 touched_files: vec![],
+                model: None,
                 raw: serde_json::Value::Null,
             })
             .collect(),

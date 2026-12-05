@@ -9,9 +9,18 @@ body { display: flex; flex-direction: column; }
 
 .app-header { display: flex; align-items: center; gap: 14px; padding: 8px 14px;
   border-bottom: 1px solid var(--line); background: var(--panel); flex: 0 0 auto; }
-.brand { display: flex; flex-direction: column; line-height: 1.1; }
+.brand { display: flex; align-items: center; gap: 9px; }
+.brand-logo { display: block; border-radius: 6px; flex: 0 0 auto; }
+.brand-text { display: flex; flex-direction: column; line-height: 1.1; white-space: nowrap; }
+.brand-version { margin-left: 4px; padding: 1px 6px; border: 1px solid var(--line); border-radius: 999px;
+  font-size: 10px; font-weight: 500; letter-spacing: 0; color: var(--muted); font-variant-numeric: tabular-nums;
+  vertical-align: 2px; }
+.brand-version:empty { display: none; }
 .brand-name { font-weight: 700; letter-spacing: .2px; }
 .brand-sub { color: var(--muted); font-size: 11px; }
+.nav { display: flex; gap: 4px; }
+.btn:disabled { opacity: .4; cursor: default; }
+.btn:disabled:hover { border-color: var(--line); }
 .search { display: flex; gap: 6px; flex: 1 1 auto; max-width: 520px; }
 .search input { flex: 1; background: var(--bg); color: var(--fg); border: 1px solid var(--line);
   border-radius: 6px; padding: 6px 10px; }
@@ -19,20 +28,77 @@ body { display: flex; flex-direction: column; }
   border-radius: 6px; padding: 6px 12px; cursor: pointer; }
 .btn:hover, .search button:hover { border-color: var(--accent); }
 .stats { color: var(--muted); font-size: 12px; white-space: nowrap; }
-.filters { display: flex; gap: 6px; flex-wrap: wrap; }
+/* The chips get a line of their own under the controls: with a dozen kinds and a few agents
+   they used to wrap three deep beside the search box and squeeze it to a few words. */
+.app-header { flex-wrap: wrap; row-gap: 8px; }
+.filter-row { order: 5; flex: 1 0 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.filters { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.app-header > .stats { margin-right: auto; }
 .chip { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line);
   background: var(--chip); color: var(--muted); cursor: pointer; }
 .chip.on { color: var(--fg); border-color: var(--accent); }
+button.chip { font-family: inherit; line-height: inherit; }
+button.chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#agent-filters { padding-left: 10px; border-left: 1px solid var(--line); }
+.chip-note { font-size: 11px; color: var(--muted); align-self: center; white-space: nowrap; }
+/* Which agent: two letters on that agent's colour, the same wherever an agent is named. */
+.agent-badge { display: inline-block; min-width: 20px; padding: 0 4px; margin-right: 5px; border-radius: 3px;
+  font-size: 9px; font-weight: 700; letter-spacing: .3px; line-height: 14px; text-align: center; color: #0e1116;
+  vertical-align: 1px; }
+.ov-sub .ov-row { padding-left: 31px; color: var(--muted); }
+
+/* `hidden` is only the UA's `display: none`, so any rule that sets `display` un-hides the
+   element — the banner showed as an empty red bar, and its × did nothing. */
+[hidden] { display: none !important; }
 
 .banner { background: #3d1d1d; color: #ffd7d7; padding: 6px 14px; display: flex; justify-content: space-between; }
 .banner button { background: none; border: none; color: inherit; cursor: pointer; font-size: 16px; }
 
-.stage { position: relative; flex: 1 1 auto; overflow: hidden; }
+.stage { position: relative; flex: 1 1 auto; overflow: hidden; --panel-w: 360px; --overview-w: 300px; }
 #canvas { display: block; width: 100%; height: 100%; cursor: grab; }
 #canvas:active { cursor: grabbing; }
 
-.panel { position: absolute; top: 0; right: 0; width: 360px; height: 100%; overflow-y: auto;
+.panel { position: absolute; top: 0; right: 0; width: var(--panel-w); height: 100%; overflow-y: auto;
   background: var(--panel); border-left: 1px solid var(--line); padding: 14px 16px 40px; }
+/* Overlay-style scrollbars for the panels: thin, no track, and the thumb only shows while the
+   pointer is over the panel — the platform default is a solid light bar on a dark page. */
+.panel, .overview, .panel-body {
+  scrollbar-width: thin; scrollbar-color: transparent transparent;
+  overscroll-behavior: contain; scroll-behavior: smooth; transition: scrollbar-color .2s;
+}
+.panel:hover, .overview:hover, .panel-body:hover { scrollbar-color: rgba(230, 237, 243, .28) transparent; }
+.panel, .overview { overflow-x: hidden; }
+/* Engines without `scrollbar-color` (older WebKit) get the same look from the prefixed parts. */
+@supports not (scrollbar-color: auto) {
+  .panel::-webkit-scrollbar, .overview::-webkit-scrollbar, .panel-body::-webkit-scrollbar { width: 8px; height: 8px; }
+  .panel::-webkit-scrollbar-track, .overview::-webkit-scrollbar-track, .panel-body::-webkit-scrollbar-track { background: transparent; }
+  .panel::-webkit-scrollbar-thumb, .overview::-webkit-scrollbar-thumb, .panel-body::-webkit-scrollbar-thumb {
+    background: transparent; border-radius: 999px; }
+  .panel:hover::-webkit-scrollbar-thumb, .overview:hover::-webkit-scrollbar-thumb, .panel-body:hover::-webkit-scrollbar-thumb {
+    background: rgba(230, 237, 243, .28); }
+}
+@media (prefers-reduced-motion: reduce) { .panel, .overview, .panel-body { scroll-behavior: auto; } }
+
+.overview { position: absolute; top: 0; left: 0; width: var(--overview-w); height: 100%; overflow-y: auto;
+  background: var(--panel); border-right: 1px solid var(--line); padding: 14px 16px 40px; }
+.overview h2 { margin: 4px 30px 2px 0; font-size: 16px; }
+.overview-total { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+.ov-kind { margin-top: 14px; }
+.ov-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 12px;
+  text-transform: uppercase; letter-spacing: .5px; color: var(--muted); }
+.ov-head b { color: var(--fg); font-weight: 600; text-transform: none; letter-spacing: 0;
+  font-variant-numeric: tabular-nums; }
+.ov-bar { height: 3px; border-radius: 2px; background: var(--chip); margin: 4px 0 4px; }
+.ov-bar span { display: block; height: 100%; border-radius: 2px; min-width: 2px; }
+.ov-top { list-style: none; margin: 0; padding: 0; }
+.ov-row { display: flex; justify-content: space-between; gap: 8px; width: 100%; padding: 3px 6px; border: 0;
+  border-radius: 4px; background: none; color: inherit; font: inherit; font-size: 12px; text-align: left; }
+button.ov-row { cursor: pointer; }
+button.ov-row:hover { background: var(--bg); }
+.ov-moment button.ov-row:hover { background: var(--panel); }
+button.ov-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ov-top .ov-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-top .ov-deg { color: var(--muted); font-variant-numeric: tabular-nums; flex: 0 0 auto; }
 .panel-x { position: absolute; top: 8px; right: 10px; background: none; border: none; color: var(--muted);
   font-size: 18px; cursor: pointer; }
 .panel h2 { margin: 4px 30px 2px 0; font-size: 16px; overflow-wrap: anywhere; }
@@ -42,9 +108,76 @@ body { display: flex; flex-direction: column; }
   border-radius: 6px; padding: 8px; max-height: 320px; overflow: auto; font-size: 12px; }
 .panel-prov { font-size: 12px; color: var(--muted); }
 .panel-prov b { color: var(--fg); font-weight: 600; }
+.panel-more { font-size: 12px; color: var(--muted); margin: 0 0 6px; }
 .panel-neighbors { list-style: none; margin: 0; padding: 0; }
-.panel-neighbors li { padding: 4px 6px; border-radius: 4px; cursor: pointer; font-size: 12px; }
+/* flex so a long label wraps beside its dot instead of dropping under it, and `anywhere` so a
+   60-character snake_case name wraps at all rather than pushing the panel sideways */
+.panel-neighbors li { display: flex; gap: 6px; padding: 4px 6px; border-radius: 4px; cursor: pointer;
+  font-size: 12px; overflow-wrap: anywhere; }
 .panel-neighbors li:hover { background: var(--bg); }
+
+.timeline { flex: 0 0 auto; padding: 8px 14px 6px; border-top: 1px solid var(--line); background: var(--panel); }
+.tl-row { display: flex; align-items: center; gap: 8px; }
+.tl-row .btn { padding: 4px 10px; }
+.tl-play { min-width: 38px; }
+.tl-now { flex: 1 1 auto; min-width: 0; display: flex; align-items: baseline; gap: 10px; white-space: nowrap; overflow: hidden; }
+.tl-date { font-variant-numeric: tabular-nums; font-weight: 600; }
+.tl-what { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+.tl-count { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tl-opt { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.tl-opt select { background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
+.tl-period { margin-top: 6px; flex-wrap: wrap; }
+.tl-opt input { background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 6px;
+  padding: 2px 6px; color-scheme: dark; font: inherit; font-size: 12px; }
+.tl-opt input:focus, .tl-opt select:focus { outline: none; border-color: var(--accent); }
+.tl-track { margin-top: 6px; }
+#tl-density { display: block; width: 100%; height: 22px; }
+#tl-range { display: block; width: 100%; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.tl-ends { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+
+/* The drag handle on a side panel's inner edge. A sibling of the panel, not a child: the
+   panel scrolls, and a handle inside it would scroll away. */
+.resizer { position: absolute; top: 0; bottom: 0; width: 9px; cursor: col-resize; z-index: 3; touch-action: none; }
+.resizer::after { content: ""; position: absolute; top: 0; bottom: 0; left: 4px; width: 2px;
+  background: transparent; transition: background .15s; }
+.resizer:hover::after, .resizer.dragging::after, .resizer:focus-visible::after { background: var(--accent); }
+.resizer:focus { outline: none; }
+#panel-resizer { right: calc(var(--panel-w) - 5px); }
+#overview-resizer { left: calc(var(--overview-w) - 5px); }
+.panel[hidden] + .resizer, .overview[hidden] + .resizer { display: none; }
+body.resizing { cursor: col-resize; user-select: none; }
+
+/* What the replay has covered so far — the top of the overview while the timeline is open. */
+.ov-moment { margin: 8px 0 14px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+.ov-moment h3 { margin: 0; font-size: 12px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); }
+.ov-span { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; margin-bottom: 8px; }
+.ov-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px 8px; margin-bottom: 4px; }
+.ov-stat b { display: block; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.ov-stat > span { font-size: 11px; color: var(--muted); }
+.ov-note { font-size: 11px; color: var(--muted); margin-top: 4px; }
+.ov-moment h4 { margin: 10px 0 2px; font-size: 11px; font-weight: 600; color: var(--muted); }
+.ins { color: #7ee787; } .del { color: #ff8182; }
+
+/* The event card on the canvas: a commit's message and size beside its node. */
+.card { position: absolute; left: 0; top: 0; width: 320px; max-width: calc(100% - 24px); z-index: 2;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .45); font-size: 12px; will-change: transform; }
+.card .panel-x { top: 4px; right: 6px; font-size: 16px; }
+.card-head { color: var(--muted); margin-right: 22px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-head b { color: var(--fg); font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.card-subject { margin: 4px 0 6px; font-size: 13px; line-height: 1.35; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.card.more .card-subject { -webkit-line-clamp: unset; }
+.card-size { font-variant-numeric: tabular-nums; color: var(--muted); }
+.card-size b { color: var(--fg); font-weight: 600; }
+.card-extra { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); max-height: 220px; overflow-y: auto;
+  scrollbar-width: thin; scrollbar-color: rgba(230, 237, 243, .28) transparent; }
+.card-msg { margin: 0 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg); font: inherit; }
+.card-files { list-style: none; margin: 0; padding: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }
+.card-files li.card-note { direction: ltr; }
+.card-files li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; color: var(--muted); }
+.card-more { margin-top: 6px; padding: 0; background: none; border: none; color: var(--accent); cursor: pointer; font-size: 12px; }
+.card-more:hover { text-decoration: underline; }
 
 .hint { flex: 0 0 auto; padding: 4px 14px; font-size: 11px; color: var(--muted);
   border-top: 1px solid var(--line); background: var(--panel); }

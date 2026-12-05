@@ -23,11 +23,46 @@ pub mod aider;
 pub mod claude_code;
 pub mod codex;
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::model::CanonicalSession;
+
+/// The UTF-8 byte-order mark. Windows tools write one at the start of a file (PowerShell's
+/// `Out-File`, Notepad), and it is not whitespace to `str::trim`.
+const BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// One transcript line as text: a leading byte-order mark removed, invalid UTF-8 replaced with
+/// U+FFFD, surrounding whitespace trimmed. `None` for a blank line.
+///
+/// Both halves are about not losing a record to its encoding. A BOM left in place makes the first
+/// record of the file `\u{feff}{…}`, which no JSON parser accepts — and for Codex that record is
+/// `session_meta`, so the session lost its repo and producer version along with it. An invalid
+/// byte inside a string value (binary tool output, a torn multi-byte character) used to drop the
+/// whole line; decoded lossily it costs one replacement character and the record survives, still
+/// valid JSON.
+pub(crate) fn line_text(raw: &[u8]) -> Option<Cow<'_, str>> {
+    let raw = raw.strip_prefix(BOM).unwrap_or(raw);
+    match String::from_utf8_lossy(raw) {
+        Cow::Borrowed(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then_some(Cow::Borrowed(t))
+        }
+        Cow::Owned(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| Cow::Owned(t.to_string()))
+        }
+    }
+}
+
+/// A whole transcript as text, by the same rules as [`line_text`]: a leading BOM removed and
+/// invalid UTF-8 replaced rather than refused. For the markdown connector, which reads a file whole
+/// — refusing it over one bad byte dropped every session the file had ever accumulated.
+pub(crate) fn file_text(bytes: &[u8]) -> Cow<'_, str> {
+    String::from_utf8_lossy(bytes.strip_prefix(BOM).unwrap_or(bytes))
+}
 
 /// Session-level context that lives in a transcript's *early* records (`cwd`, the commit, the
 /// producer's version, the start time). A tail read may never see those records, so the cursor

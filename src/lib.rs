@@ -48,9 +48,17 @@ pub mod model;
 /// panic-free `println!` every subcommand prints through.
 pub mod out;
 pub mod redact;
+/// Paths as people read them: `canonicalize` without Windows' verbatim `\\?\` prefix.
+pub mod paths;
+/// Peer-safe scrubbing for `lore export --share`: PII out, keyed pseudonyms in.
+pub mod scrub;
+/// Sealing a bundle to its recipients (`--encrypt-to`, `--identity`): the age format, post-quantum keys.
+pub mod crypt;
 /// Scheduled retention — the policy layer over `store::Store::forget` (`STRATEGY` C2 driver 2).
 pub mod retention;
 pub mod store;
+/// The seam a cipher plugs into to keep a store encrypted at rest ([`store::Store::open_at_rest`]).
+pub mod at_rest;
 /// The System-1 judgment seam — typed questions answered with calibrated probabilities by any
 /// server on the shared `POST /v1/systemone` protocol, hosted or self-hosted, behind the
 /// `systemone` feature (`typesafe` is a deprecated alias). PLAN.md §5.4 J1.

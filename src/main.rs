@@ -107,6 +107,10 @@ enum Cmd {
         /// (skip unchanged files, tail the ones that grew) is what you want.
         #[arg(long)]
         full: bool,
+        /// How many of the newest commits become Commit nodes — how far back the timeline
+        /// replays. 0 = the whole history. Sessions are anchored against at least the newest 1,000.
+        #[arg(long, default_value_t = lore::store::DEFAULT_HISTORY)]
+        history: usize,
     },
     /// Run the canvas + API (loopback by default).
     Serve {
@@ -227,7 +231,8 @@ enum Cmd {
         #[arg(long)]
         with_vectors: bool,
         /// Attribution recorded in the manifest, for whoever receives this ("alice@acme",
-        /// "platform team, 2026-Q3"). Never inferred.
+        /// "platform team, 2026-Q3"). Never inferred, and written as given even with `--share`: it
+        /// is the sender's own attribution, so put in it only what you mean the recipient to see.
         #[arg(long)]
         source: Option<String>,
         /// Only memory **ingested** on or after this date (`YYYY-MM-DD`, UTC) — a question about
@@ -252,8 +257,35 @@ enum Cmd {
         /// The repo whose tags `--since-tag`/`--until-tag` name. Defaults to the working directory.
         #[arg(long)]
         repo: Option<PathBuf>,
+        /// Scrub the bundle for handing to someone else: emails, URL credentials, IP addresses,
+        /// phone numbers, home directories and the usernames they reveal, and commit authors are
+        /// removed or pseudonymized, secrets are redacted again, transcript paths are dropped and
+        /// node ids are re-keyed. Your store is not changed. Names in free-form prose with no
+        /// recognisable shape are NOT caught — the manifest says so, and so does this command.
+        #[arg(long)]
+        share: bool,
+        /// Like `--share`, under a key kept in FILE (created once the first such export succeeds;
+        /// owner-only on Unix, and a warning if an existing one is readable by others), so that
+        /// successive shares to the same peer give the same pseudonyms and ids and their import
+        /// updates rather than duplicates. Keep the file private: anyone holding it can test a
+        /// guess against the bundle's pseudonyms.
+        #[arg(long, value_name = "FILE")]
+        share_key: Option<PathBuf>,
+        /// Encrypt the bundle so only these recipients can read it: a post-quantum age recipient
+        /// (`age1pq1…`, from `lore keygen`) or a file of them, one per line. Repeatable — any one of
+        /// them can open it. The bundle is sealed in memory; no plaintext copy is written.
+        #[arg(long, value_name = "RECIPIENT|FILE")]
+        encrypt_to: Vec<String>,
         #[arg(long, default_value = ".lore")]
         data_dir: PathBuf,
+    },
+    /// Make a key pair for receiving encrypted bundles. Writes the secret identity to FILE
+    /// (owner-only; it must not exist yet) and prints the public recipient — the `age1pq1…` line to
+    /// give whoever will send you a bundle (`lore export --encrypt-to`). Post-quantum (ML-KEM-768
+    /// with X25519), in the age format.
+    Keygen {
+        /// Where to write the identity. Keep it private; `lore import --identity` reads it.
+        file: PathBuf,
     },
     /// Run the local daemon: one process owns the data dir, and clients are thin.
     ///
@@ -292,6 +324,9 @@ enum Cmd {
         /// Take only the graph — skip the sender's intent labels and trained head.
         #[arg(long)]
         graph_only: bool,
+        /// Your identity file (from `lore keygen`), for a bundle that was encrypted to you.
+        #[arg(long, value_name = "FILE")]
+        identity: Option<PathBuf>,
         #[arg(long, default_value = ".lore")]
         data_dir: PathBuf,
     },
@@ -331,6 +366,9 @@ enum Cmd {
         /// Stop after this many ticks (0 = run until interrupted). Mostly for testing.
         #[arg(long, default_value_t = 0)]
         ticks: u64,
+        /// As for `lore index`: newest commits kept as Commit nodes (0 = all).
+        #[arg(long, default_value_t = lore::store::DEFAULT_HISTORY)]
+        history: usize,
     },
     /// Write the hooks that keep memory fresh without anyone remembering to: a Claude Code
     /// `SessionEnd` hook and/or a git `post-commit` hook that run `lore index`.
@@ -405,7 +443,8 @@ fn run() -> anyhow::Result<()> {
             data_dir,
             dry_run,
             full,
-        } => cmd_index(sessions, &repo, &source, &data_dir, dry_run, full),
+            history,
+        } => cmd_index(sessions, &repo, &source, &data_dir, dry_run, full, history),
         Cmd::Serve { addr, expose, data_dir } => cmd_serve(&addr, expose, &data_dir),
         Cmd::Ask { query, data_dir, k, json, intent } => {
             cmd_ask(&query, &data_dir, k, json, intent.as_deref())
@@ -441,12 +480,18 @@ fn run() -> anyhow::Result<()> {
             since_tag,
             until_tag,
             repo,
+            share,
+            share_key,
+            encrypt_to,
             data_dir,
         } => cmd_export(
             out.as_deref(),
             &scope,
             with_vectors,
             source,
+            share_key_for(share, share_key.as_deref())?,
+            share_key.as_deref(),
+            &encrypt_to,
             since.as_deref(),
             until.as_deref(),
             since_tag.as_deref(),
@@ -456,15 +501,16 @@ fn run() -> anyhow::Result<()> {
         ),
         Cmd::Attest { cmd } => cmd_attest(cmd),
         Cmd::Daemon { allow_write, data_dir } => cmd_daemon(allow_write, &data_dir),
-        Cmd::Import { file, dry_run, graph_only, data_dir } => {
-            cmd_import(file.as_deref(), dry_run, graph_only, &data_dir)
+        Cmd::Import { file, dry_run, graph_only, identity, data_dir } => {
+            cmd_import(file.as_deref(), dry_run, graph_only, identity.as_deref(), &data_dir)
         }
+        Cmd::Keygen { file } => cmd_keygen(&file),
         Cmd::Context { repo, focus, since, budget, format, data_dir } => {
             cmd_context(&data_dir, repo, focus, since, budget, &format)
         }
         Cmd::Mcp { data_dir, read_only } => cmd_mcp(&data_dir, read_only),
-        Cmd::Watch { sessions, repo, source, data_dir, interval, ticks } => {
-            cmd_watch(sessions, &repo, &source, &data_dir, interval, ticks)
+        Cmd::Watch { sessions, repo, source, data_dir, interval, ticks, history } => {
+            cmd_watch(sessions, &repo, &source, &data_dir, interval, ticks, history)
         }
         Cmd::InstallHooks { scope, git, repo, data_dir, print } => {
             cmd_install_hooks(&scope, git, repo, &data_dir, print)
@@ -508,6 +554,8 @@ struct RepoCtx {
     canon: PathBuf,
     /// The commit axis: the last N commits, for resolving what was HEAD when a chat happened.
     timeline: Option<lore::git::History>,
+    /// `--history`: the newest commits kept as Commit nodes (0 = all).
+    history: usize,
 }
 
 /// The connector ids this build actually ships, for error messages that can't go stale.
@@ -535,6 +583,13 @@ fn resolve_connectors(sources: &[String]) -> anyhow::Result<Vec<Box<dyn SessionS
     Ok(out)
 }
 
+/// Say, on stderr, that `n` lines of `file` were not readable records and were left out.
+fn report_unreadable(file: &Path, n: usize) {
+    if n > 0 {
+        eprintln!("  ! {}: {n} unreadable line(s) left out", file.display());
+    }
+}
+
 /// `--sessions` names files in ONE connector's format, so it cannot be shared across several.
 ///
 /// Split out of `cmd_index` so the rule is testable without a `Store` or a filesystem — the
@@ -558,7 +613,7 @@ fn check_sessions_scope(has_sessions: bool, ids: &[&str]) -> anyhow::Result<()> 
 /// under `--repo /a/sub` is anchored to `/a/sub` rather than to an enclosing `--repo /a`.
 fn stamp_contemporaneous_commit(sess: &mut lore::model::CanonicalSession, repos: &[RepoCtx]) {
     let Some(sr) = sess.repo_root.as_deref() else { return };
-    let Ok(cwd) = Path::new(sr).canonicalize() else { return };
+    let Ok(cwd) = lore::paths::canonical(Path::new(sr)) else { return };
 
     let Some(rc) = most_specific_repo(&cwd, repos) else { return };
     let Some(t) = &rc.timeline else { return };
@@ -588,12 +643,11 @@ fn most_specific_repo<'a>(cwd: &Path, repos: &'a [RepoCtx]) -> Option<&'a RepoCt
 ///
 /// Shared by `index` and `watch` so the two cannot disagree about which repo a session is
 /// anchored to. `report` prints the per-repo line the CLI shows; the watcher stays quiet.
-fn repo_contexts(repos: &[PathBuf], report: bool) -> anyhow::Result<Vec<RepoCtx>> {
+fn repo_contexts(repos: &[PathBuf], report: bool, history: usize) -> anyhow::Result<Vec<RepoCtx>> {
     let mut out: Vec<RepoCtx> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for r in repos {
-        let canon = r
-            .canonicalize()
+        let canon = lore::paths::canonical(r)
             .with_context(|| format!("--repo path not found: {}", r.display()))?;
         // The same repo named twice (`.` and its absolute path both resolve here) must not be
         // mined and crunched twice — `--source` de-duplicates, so `--repo` should too.
@@ -603,7 +657,9 @@ fn repo_contexts(repos: &[PathBuf], report: bool) -> anyhow::Result<Vec<RepoCtx>
         // Report a repo with no usable commit axis rather than going quiet. `timeline` is None
         // for a non-repo, a bare repo, or one with no commits — the repo is still crunched, but
         // every session under it stays unanchored, and commit provenance is the whole point.
-        let timeline = lore::git::timeline(r, 1000);
+        // Anchoring reads no diffs (~40 ms for 2,000 commits), so it goes at least as deep as the
+        // commit nodes do: a session must be able to anchor to any commit the graph shows.
+        let timeline = lore::git::timeline(r, lore::store::history_cap(history).max(1000));
         if report {
             match timeline.as_ref().and_then(|t| t.head_short().map(|h| (t, h))) {
                 Some((t, head)) => outln!(
@@ -617,7 +673,7 @@ fn repo_contexts(repos: &[PathBuf], report: bool) -> anyhow::Result<Vec<RepoCtx>
                 ),
             }
         }
-        out.push(RepoCtx { path: r.clone(), canon, timeline });
+        out.push(RepoCtx { path: r.clone(), canon, timeline, history });
     }
     Ok(out)
 }
@@ -634,6 +690,7 @@ fn cmd_index(
     data_dir: &Path,
     dry_run: bool,
     full: bool,
+    history: usize,
 ) -> anyhow::Result<()> {
     lore::init_tracing();
     let connectors = resolve_connectors(sources)?;
@@ -648,7 +705,7 @@ fn cmd_index(
 
     // The commit axis of the provenance wedge: anchor each session to the commit that was HEAD
     // when the chat happened (cheap, diff-free walk), per repo.
-    let repo_ctxs = repo_contexts(repos, true)?;
+    let repo_ctxs = repo_contexts(repos, true, history)?;
 
     let mut store = Store::open(data_dir)?;
     if full {
@@ -658,6 +715,9 @@ fn cmd_index(
     let mut turns_total = 0usize;
     let mut skipped = 0usize;
     let mut tailed = 0usize;
+    // Lines that were not records, summed over every file. Reported per file as they happen and
+    // again in the total, so a partial read is never presented as a complete one.
+    let mut unreadable_total = 0usize;
     for connector in &connectors {
         let files = resolve_sessions(connector.as_ref(), sessions.clone())?;
         outln!("source {}: {} transcript file(s)", connector.id(), files.len());
@@ -668,8 +728,12 @@ fn cmd_index(
                     Ok(sess) => {
                         turns_total += sess.turns.len();
                         sessions_ok += 1;
+                        unreadable_total += sess.unreadable_lines;
+                        report_unreadable(f, sess.unreadable_lines);
                     }
-                    Err(e) => eprintln!("  ! skipped {}: {e}", f.display()),
+                    // `{e:#}` prints the cause chain: "reading aider transcript …" alone hides
+                    // whether the file was missing, unreadable, or something else.
+                    Err(e) => eprintln!("  ! skipped {}: {e:#}", f.display()),
                 }
                 continue;
             }
@@ -684,14 +748,16 @@ fn cmd_index(
             });
             match outcome {
                 Ok(lore::store::FeedOutcome::Skipped) => skipped += 1,
-                Ok(lore::store::FeedOutcome::Ingested { turns, incremental }) => {
+                Ok(lore::store::FeedOutcome::Ingested { turns, incremental, unreadable }) => {
                     turns_total += turns;
                     sessions_ok += 1;
                     if incremental {
                         tailed += 1;
                     }
+                    unreadable_total += unreadable;
+                    report_unreadable(f, unreadable);
                 }
-                Err(e) => eprintln!("  ! skipped {}: {e}", f.display()),
+                Err(e) => eprintln!("  ! skipped {}: {e:#}", f.display()),
             }
         }
     }
@@ -699,12 +765,18 @@ fn cmd_index(
         "ingested {sessions_ok} session(s), {turns_total} turn(s) \
          ({tailed} tailed, {skipped} unchanged and skipped)"
     );
+    if unreadable_total > 0 {
+        eprintln!(
+            "  ! {unreadable_total} line(s) across these transcripts were not readable records and \
+             were left out — the files above marked with `!` say where"
+        );
+    }
 
     for rc in &repo_ctxs {
         if dry_run {
             outln!("(dry-run) would crunch repo {}", rc.path.display());
         } else {
-            store.ingest_repo(&rc.path)?;
+            store.ingest_repo_with(&rc.path, rc.history)?;
             outln!("crunched repo {}", rc.path.display());
         }
     }
@@ -720,6 +792,7 @@ fn cmd_index(
         // Session lineage: chain each session to the one it follows in the same repo, so a
         // resuming agent has a thread to pull rather than a pile of islands.
         store.link_session_lineage()?;
+        store.stamp_session_models()?;
         let index_backend = store.index.backend();
         store.save()?;
         outln!(
@@ -741,12 +814,87 @@ fn cmd_index(
 /// read-write path is the fallback for exactly one case — there is no store yet — so a first
 /// run still creates one and the command reports an empty graph in its own words rather than
 /// "no store at …".
-fn open_for_read(data_dir: &Path) -> anyhow::Result<Store> {
+fn open_for_read(data_dir: &Path) -> anyhow::Result<ReadStore> {
     match Store::open_read_only(data_dir) {
-        Ok(s) => Ok(s),
+        Ok(s) => Ok(s.into()),
         // A real failure (held by a writer, or unreadable) when a store is actually there.
         Err(e) if data_dir.join("graph.redb").exists() => Err(e),
-        Err(_) => Store::open_auto(data_dir),
+        // Nothing there yet. A read must not create the store it was asked to read — `lore intent
+        // classify` in a fresh checkout used to leave an empty `.lore/` behind — so answer from an
+        // empty store in a scratch dir that goes when the command does.
+        Err(_) if !data_dir.exists() => {
+            let scratch = Scratch::new().context("creating a scratch dir for an empty store")?;
+            let store = Store::open(&scratch.0)?;
+            Ok(ReadStore { store, _scratch: Some(scratch) })
+        }
+        Err(_) => Store::open_auto(data_dir).map(Into::into),
+    }
+}
+
+/// A store opened for reading. When there was no store, it is an empty one in a scratch dir,
+/// removed on drop — after the store, which is declared first and so dropped first.
+struct ReadStore {
+    store: Store,
+    _scratch: Option<Scratch>,
+}
+
+/// A directory under the system temp dir, removed (with everything in it) on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> anyhow::Result<Self> {
+        let mut r = [0u8; 8];
+        getrandom::fill(&mut r).map_err(|e| anyhow::anyhow!("no OS randomness: {e}"))?;
+        let name: String = r.iter().map(|b| format!("{b:02x}")).collect();
+        let tmp = std::env::temp_dir();
+        Self::sweep(&tmp);
+        let dir = tmp.join(format!("lore-empty-{name}"));
+        std::fs::create_dir(&dir)?;
+        Ok(Scratch(dir))
+    }
+
+    /// Remove scratch dirs a day old or more. `Drop` does not run when a process is killed — a
+    /// `lore serve` over no store is ended by Ctrl-C — so the next one cleans up after it. A day,
+    /// so a server that is still running keeps its own.
+    fn sweep(tmp: &Path) {
+        let Ok(entries) = std::fs::read_dir(tmp) else { return };
+        let day = std::time::Duration::from_secs(24 * 3600);
+        for e in entries.flatten() {
+            let stale = e.file_name().to_string_lossy().starts_with("lore-empty-")
+                && e.metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age >= day);
+            if stale {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl From<Store> for ReadStore {
+    fn from(store: Store) -> Self {
+        ReadStore { store, _scratch: None }
+    }
+}
+
+impl std::ops::Deref for ReadStore {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        &self.store
+    }
+}
+
+impl std::ops::DerefMut for ReadStore {
+    fn deref_mut(&mut self) -> &mut Store {
+        &mut self.store
     }
 }
 
@@ -804,6 +952,8 @@ fn cmd_serve(addr: &str, expose: bool, data_dir: &Path) -> anyhow::Result<()> {
          port can read every decision and every note in it.");
     }
     let rt = tokio::runtime::Runtime::new()?;
+    // The scratch dir (when there was no store) must outlive the server, so it is held here.
+    let ReadStore { store, _scratch } = store;
     rt.block_on(lore::api::serve(addr, store))
 }
 
@@ -984,6 +1134,7 @@ fn cmd_watch(
     data_dir: &Path,
     interval: u64,
     ticks: u64,
+    history: usize,
 ) -> anyhow::Result<()> {
     lore::init_tracing();
     let connectors = resolve_connectors(sources)?;
@@ -991,7 +1142,7 @@ fn cmd_watch(
         sessions.is_some(),
         &connectors.iter().map(|c| c.id()).collect::<Vec<_>>(),
     )?;
-    let repo_ctxs = repo_contexts(repos, false)?;
+    let repo_ctxs = repo_contexts(repos, false, history)?;
     let period = std::time::Duration::from_secs(interval.max(1));
     outln!(
         "watching {} source(s) and {} repo(s) every {}s → {} (ctrl-c to stop)",
@@ -1065,7 +1216,7 @@ fn watch_tick(
     for (i, rc) in repo_ctxs.iter().enumerate() {
         let head = lore::git::timeline(&rc.path, 1).and_then(|t| t.head);
         if first || head != heads[i] {
-            store.ingest_repo(&rc.path)?;
+            store.ingest_repo_with(&rc.path, rc.history)?;
             heads[i] = head;
             crunched += 1;
         }
@@ -1075,6 +1226,7 @@ fn watch_tick(
     if ingested > 0 || drained > 0 || crunched > 0 {
         store.detect_supersessions()?;
         store.link_session_lineage()?;
+        store.stamp_session_models()?;
         store.save()?;
         outln!(
             "+{turns} turn(s) from {ingested} session(s), {crunched} repo crunch(es), \
@@ -1185,7 +1337,7 @@ fn cmd_install_hooks(
         Some(r) => r,
         None => std::env::current_dir()?,
     };
-    let repo = repo.canonicalize().unwrap_or(repo);
+    let repo = lore::paths::canonical(&repo).unwrap_or(repo);
     let command = hook_command(&repo, data_dir);
 
     let settings = match scope {
@@ -1393,7 +1545,7 @@ fn cmd_retention(
     };
 
     // Read-only for a dry run, so inspecting costs nobody the write lock.
-    let mut store = if dry_run { open_for_read(data_dir)? } else { Store::open_auto(data_dir)? };
+    let mut store = if dry_run { open_for_read(data_dir)? } else { Store::open_auto(data_dir)?.into() };
     // One clock reading for the plan and the sweep, so the dry run and what follows it are judged
     // against the same instant rather than two a few milliseconds apart.
     let now = std::time::SystemTime::now()
@@ -1487,7 +1639,7 @@ fn cmd_forget(id: &str, dry_run: bool, yes: bool, data_dir: &Path) -> anyhow::Re
         .with_context(|| format!("`{id}` is not a node id — `lore ask --json` prints them"))?;
 
     // Read-only for a dry run, so inspecting costs nobody the write lock.
-    let mut store = if dry_run { open_for_read(data_dir)? } else { Store::open_auto(data_dir)? };
+    let mut store = if dry_run { open_for_read(data_dir)? } else { Store::open_auto(data_dir)?.into() };
     let Some(node) = store.graph.get(id).cloned() else {
         outln!("nothing to forget: no node {id} in {}", data_dir.display());
         return Ok(());
@@ -1702,9 +1854,11 @@ fn cmd_attest(cmd: AttestCmd) -> anyhow::Result<()> {
     }
 }
 
-#[cfg(feature = "attest")]
+/// 64 hex characters → 32 bytes. Strict: `from_str_radix` accepts a leading `+`, so `"+f"` would
+/// read as `0x0f` and a malformed key would be taken for a different one instead of refused — the
+/// same fault the attestation decoder had (`attest::unhex`).
 fn parse_hex32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = [0u8; 32];
@@ -1714,6 +1868,135 @@ fn parse_hex32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// Build a bundle in memory and seal it to `encrypt_to`. Returns the manifest and the ciphertext.
+#[cfg(feature = "encrypt")]
+fn seal_bundle(
+    store: &lore::store::Store,
+    data_dir: &Path,
+    opts: &lore::bundle::ExportOptions,
+    encrypt_to: &[String],
+) -> anyhow::Result<(lore::bundle::Manifest, Vec<u8>, usize)> {
+    let recipients = lore::crypt::recipients(encrypt_to)?;
+    let mut plain = Vec::new();
+    let manifest = lore::bundle::export(store, data_dir, opts, &mut plain)?;
+    let sealed = lore::crypt::encrypt(&plain, &recipients)?;
+    Ok((manifest, sealed, recipients.len()))
+}
+
+#[cfg(not(feature = "encrypt"))]
+fn seal_bundle(
+    _: &lore::store::Store,
+    _: &Path,
+    _: &lore::bundle::ExportOptions,
+    _: &[String],
+) -> anyhow::Result<(lore::bundle::Manifest, Vec<u8>, usize)> {
+    anyhow::bail!("--encrypt-to: {}", lore::crypt::NO_SUPPORT)
+}
+
+/// `lore keygen` — a new identity for receiving encrypted bundles.
+#[cfg(feature = "encrypt")]
+fn cmd_keygen(file: &Path) -> anyhow::Result<()> {
+    let recipient = lore::crypt::keygen_to(file)?;
+    eprintln!("wrote identity {} — keep it private", file.display());
+    eprintln!("your recipient (give this to whoever will send you a bundle):");
+    outln!("{recipient}");
+    Ok(())
+}
+
+#[cfg(not(feature = "encrypt"))]
+fn cmd_keygen(_: &Path) -> anyhow::Result<()> {
+    anyhow::bail!("{}", lore::crypt::NO_SUPPORT)
+}
+
+/// Read a bundle's bytes and, if they are sealed, open them with `identity`.
+fn open_bundle_bytes(bytes: Vec<u8>, identity: Option<&Path>) -> anyhow::Result<Vec<u8>> {
+    if !lore::crypt::is_encrypted(&bytes) {
+        return Ok(bytes);
+    }
+    let Some(id) = identity else {
+        anyhow::bail!(
+            "this bundle is encrypted — pass the identity it was encrypted to with --identity FILE"
+        );
+    };
+    #[cfg(feature = "encrypt")]
+    {
+        lore::crypt::decrypt(&bytes, id)
+    }
+    #[cfg(not(feature = "encrypt"))]
+    {
+        let _ = id;
+        anyhow::bail!("this bundle is encrypted, and {}", lore::crypt::NO_SUPPORT)
+    }
+}
+
+/// The share key `lore export` should scrub under: none for a backup, a fresh one for `--share`,
+/// or the one kept in `--share-key FILE`. A new key file is NOT written here — only once the
+/// export has succeeded ([`save_new_share_key`]), so a refused export leaves no orphan key behind.
+fn share_key_for(share: bool, file: Option<&Path>) -> anyhow::Result<Option<[u8; 32]>> {
+    let fresh = || -> anyhow::Result<[u8; 32]> {
+        let mut k = [0u8; 32];
+        getrandom::fill(&mut k).map_err(|e| anyhow::anyhow!("no OS randomness for a share key: {e}"))?;
+        Ok(k)
+    };
+    let Some(file) = file else {
+        return if share { fresh().map(Some) } else { Ok(None) };
+    };
+    if !file.exists() {
+        return fresh().map(Some);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(file)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            eprintln!(
+                "  ! {} is readable by others (mode {:o}); anyone who can read it can link every \
+                 pseudonym in every bundle shared under it. chmod 600 it.",
+                file.display(),
+                mode & 0o777
+            );
+        }
+    }
+    let text = std::fs::read_to_string(file)
+        .with_context(|| format!("reading share key {}", file.display()))?;
+    parse_hex32(text.trim())
+        .map(Some)
+        .with_context(|| format!("{} is not a share key (64 hex characters)", file.display()))
+}
+
+/// Write a share key to a `--share-key` file that did not exist when the export began. Owner-only
+/// from creation on Unix (0600, not chmod-ed after); elsewhere it gets the directory's default
+/// permissions, which the message says.
+fn save_new_share_key(file: &Path, key: &[u8; 32]) -> anyhow::Result<()> {
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    use std::io::Write as _;
+    opts.open(file)
+        .and_then(|mut f| writeln!(f, "{hex}"))
+        .with_context(|| {
+            format!(
+                "the bundle was written, but its share key could not be saved to {} — shares to the \
+                 same peer will not reuse its pseudonyms",
+                file.display()
+            )
+        })?;
+    if cfg!(unix) {
+        eprintln!("created share key {} (owner-only) — keep it private", file.display());
+    } else {
+        eprintln!(
+            "created share key {} — keep it private; restrict who can read it, this OS has no 0600",
+            file.display()
+        );
+    }
+    Ok(())
+}
+
 /// `lore export` — write a portable bundle.
 #[allow(clippy::too_many_arguments)]
 fn cmd_export(
@@ -1721,6 +2004,9 @@ fn cmd_export(
     scope: &str,
     with_vectors: bool,
     source: Option<String>,
+    share: Option<[u8; 32]>,
+    share_key_file: Option<&Path>,
+    encrypt_to: &[String],
     since: Option<&str>,
     until: Option<&str>,
     since_tag: Option<&str>,
@@ -1767,11 +2053,29 @@ fn cmd_export(
     }
     let store = open_for_read(data_dir)?;
     let opts =
-        ExportOptions { scope, range_clock, since_ms, until_ms, with_vectors, source };
+        ExportOptions { scope, range_clock, since_ms, until_ms, with_vectors, source, share };
 
     // stdout when no path (or `-`), so `lore export | ssh host lore import` works.
     let to_stdout = out.is_none_or(|p| p.as_os_str() == "-");
-    let manifest = if to_stdout {
+    let manifest = if !encrypt_to.is_empty() {
+        // Sealed: build the bundle in memory, encrypt, then write only ciphertext. Recipients are
+        // parsed first, so a bad one fails before any work is done.
+        let (manifest, bytes, recipients) = seal_bundle(&store, data_dir, &opts, encrypt_to)?;
+        if to_stdout {
+            use std::io::Write as _;
+            let stdout = std::io::stdout();
+            let mut w = stdout.lock();
+            w.write_all(&bytes).context("writing the encrypted bundle")?;
+            w.flush()?;
+        } else {
+            let path = out.expect("checked above");
+            std::fs::write(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+        }
+        eprintln!(
+            "encrypted to {recipients} recipient(s) — only their identities can open it"
+        );
+        manifest
+    } else if to_stdout {
         let stdout = std::io::stdout();
         let mut w = std::io::BufWriter::new(stdout.lock());
         bundle::export(&store, data_dir, &opts, &mut w)?
@@ -1782,6 +2086,12 @@ fn cmd_export(
         let mut w = std::io::BufWriter::new(file);
         bundle::export(&store, data_dir, &opts, &mut w)?
     };
+
+    if let (Some(key), Some(file)) = (share, share_key_file) {
+        if !file.exists() {
+            save_new_share_key(file, &key)?;
+        }
+    }
 
     // Everything human goes to stderr, so it never contaminates a piped bundle.
     let c = &manifest.counts;
@@ -1796,6 +2106,17 @@ fn cmd_export(
     );
     if let Some(p) = out.filter(|_| !to_stdout) {
         eprintln!("wrote {}", p.display());
+    }
+    if let Some(share) = &manifest.share {
+        // Said here, to the person about to send it, and not only in the manifest the recipient
+        // reads: the decision to forward a bundle is made on this side.
+        let removed = if share.removed.is_empty() {
+            "nothing matched".to_string()
+        } else {
+            share.removed.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", ")
+        };
+        eprintln!("scrubbed for sharing ({}): {removed}", share.profile);
+        eprintln!("  ! {}", share.warning);
     }
     match &manifest.embedder {
         Some(id) => eprintln!(
@@ -1814,23 +2135,27 @@ fn cmd_import(
     file: Option<&Path>,
     dry_run: bool,
     graph_only: bool,
+    identity: Option<&Path>,
     data_dir: &Path,
 ) -> anyhow::Result<()> {
     use lore::bundle::{self, ImportOptions};
+    use std::io::Read as _;
 
     // Read and validate the whole bundle BEFORE opening the store for writing: a bad file should
-    // not have cost anyone the write lock.
-    let parsed = match file {
+    // not have cost anyone the write lock. Read as bytes first, so a sealed bundle is recognised
+    // and opened in memory before anything tries to parse it.
+    let bytes = match file {
         Some(p) if p.as_os_str() != "-" => {
-            let f = std::fs::File::open(p).with_context(|| format!("opening {}", p.display()))?;
-            bundle::read(std::io::BufReader::new(f))
+            std::fs::read(p).with_context(|| format!("opening {}", p.display()))?
         }
         _ => {
-            let stdin = std::io::stdin();
-            bundle::read(stdin.lock())
+            let mut b = Vec::new();
+            std::io::stdin().lock().read_to_end(&mut b).context("reading stdin")?;
+            b
         }
-    }
-    .context("reading the bundle")?;
+    };
+    let bytes = open_bundle_bytes(bytes, identity)?;
+    let parsed = bundle::read(&bytes[..]).context("reading the bundle")?;
 
     let m = &parsed.manifest;
     let created = chrono::DateTime::from_timestamp_millis(m.created_ms)
@@ -1843,6 +2168,14 @@ fn cmd_import(
     if let Some(src) = &m.source {
         outln!("source    {src}   (as stated by the sender — not verified)");
     }
+    if let Some(share) = &m.share {
+        // The recipient is who decides whether to forward it on, so they are told what the scrub
+        // did and could not do — the same words the sender saw.
+        let removed: Vec<String> = share.removed.iter().map(|(k, n)| format!("{n} {k}")).collect();
+        outln!("shared    scrubbed by the sender ({}): {}", share.profile,
+            if removed.is_empty() { "nothing matched".into() } else { removed.join(", ") });
+        outln!("          {}", share.warning);
+    }
     if parsed.skipped > 0 {
         outln!("WARNING   {} line(s) could not be parsed and will be ignored", parsed.skipped);
     }
@@ -1850,7 +2183,7 @@ fn cmd_import(
     outln!();
 
     // A dry run only reads, so it can use a snapshot and never contends for the write lock.
-    let mut store = if dry_run { open_for_read(data_dir)? } else { Store::open_auto(data_dir)? };
+    let mut store = if dry_run { open_for_read(data_dir)? } else { Store::open_auto(data_dir)?.into() };
     let report = bundle::import(
         &mut store,
         data_dir,
@@ -2145,7 +2478,7 @@ mod tests {
     }
 
     fn ctx(canon: &Path) -> RepoCtx {
-        RepoCtx { path: canon.to_path_buf(), canon: canon.to_path_buf(), timeline: None }
+        RepoCtx { path: canon.to_path_buf(), canon: canon.to_path_buf(), timeline: None, history: 0 }
     }
 
     fn ids(cs: &[Box<dyn SessionSource>]) -> Vec<&'static str> {

@@ -58,8 +58,11 @@ impl SessionSource for Aider {
     }
 
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
-        let text = std::fs::read_to_string(path)
+        // Read as bytes and decode leniently: aider appends every session in the repo to this
+        // one file, so refusing it over a single invalid byte dropped all of them.
+        let bytes = std::fs::read(path)
             .with_context(|| format!("reading aider transcript {}", path.display()))?;
+        let text = super::file_text(&bytes);
 
         let repo_root = path.parent().map(|p| p.display().to_string());
         let mut started_at_ms: Option<i64> = None;
@@ -71,8 +74,13 @@ impl SessionSource for Aider {
         let mut buf = String::new();
         let mut touched: Vec<String> = Vec::new();
         let mut block_start = 0usize;
+        // aider prints `> Model: <name> with <format> edit format` (older) or
+        // `> Main model: <name> …` (newer) each time it starts; the replies that follow are that
+        // model's until the next banner.
+        let mut current_model: Option<String> = None;
 
         let flush = |kind: Option<MessageKind>,
+                     model: &Option<String>,
                      buf: &mut String,
                      touched: &mut Vec<String>,
                      turns: &mut Vec<Turn>,
@@ -92,6 +100,7 @@ impl SessionSource for Aider {
                 // aider .md carries no reliable per-turn ts; only the session start header.
                 ts_ms: None,
                 touched_files: std::mem::take(touched),
+                model: (kind == MessageKind::Assistant).then(|| model.clone()).flatten(),
                 raw,
             });
             buf.clear();
@@ -100,7 +109,7 @@ impl SessionSource for Aider {
         for (i, line) in text.lines().enumerate() {
             // Session header: `# aider chat started at 2026-05-02 14:11:22`
             if let Some(ts) = line.strip_prefix("# aider chat started at ") {
-                flush(pending_kind.take(), &mut buf, &mut touched, &mut turns, block_start, i);
+                flush(pending_kind.take(), &current_model, &mut buf, &mut touched, &mut turns, block_start, i);
                 if started_at_ms.is_none() {
                     started_at_ms = parse_aider_ts(ts.trim());
                 }
@@ -108,12 +117,19 @@ impl SessionSource for Aider {
             }
             // User turn opener.
             if let Some(rest) = line.strip_prefix("#### ") {
-                flush(pending_kind.take(), &mut buf, &mut touched, &mut turns, block_start, i);
+                flush(pending_kind.take(), &current_model, &mut buf, &mut touched, &mut turns, block_start, i);
                 pending_kind = Some(MessageKind::User);
                 block_start = i;
                 buf.push_str(rest);
                 buf.push('\n');
                 continue;
+            }
+            if let Some(rest) = line.strip_prefix("> Model:").or_else(|| line.strip_prefix("> Main model:")) {
+                if let Some(name) = rest.split_whitespace().next() {
+                    // closes the reply before it: that one was the previous model's
+                    flush(pending_kind.take(), &current_model, &mut buf, &mut touched, &mut turns, block_start, i);
+                    current_model = Some(name.to_string());
+                }
             }
             // `> Applied edit to <path>.` = a touched file. Attributed to whichever turn
             // is currently open — in real aider output that's the Assistant reply.
@@ -128,6 +144,7 @@ impl SessionSource for Aider {
                     // First non-`####` line after a user opener flips to the assistant reply.
                     flush(
                         Some(MessageKind::User),
+                        &current_model,
                         &mut buf,
                         &mut touched,
                         &mut turns,
@@ -149,6 +166,7 @@ impl SessionSource for Aider {
         }
         flush(
             pending_kind.take(),
+            &current_model,
             &mut buf,
             &mut touched,
             &mut turns,
@@ -177,6 +195,8 @@ impl SessionSource for Aider {
             // aider .md has no version marker; `lore doctor` notes it as absent.
             connector_version: None,
             turns,
+            // Markdown has no record boundaries to fail on: every line is text to something.
+            unreadable_lines: 0,
         })
     }
 }
@@ -242,5 +262,44 @@ mod tests {
         let s = Aider.read_session(f.path()).unwrap();
         assert_eq!(s.agent, AgentKind::Aider);
         assert!(s.turns.is_empty());
+    }
+
+    #[test]
+    fn replies_take_the_model_of_the_banner_before_them() {
+        let md = [
+            "# aider chat started at 2026-05-02 14:11:22",
+            "> Model: gpt-4 with diff edit format",
+            "",
+            "#### first question",
+            "",
+            "first answer",
+            "",
+            "# aider chat started at 2026-05-03 09:00:00",
+            "> Main model: claude-sonnet-5-5 with diff edit format",
+            "> Weak model: claude-haiku-5-5",
+            "",
+            "#### second question",
+            "",
+            "second answer",
+            "",
+        ]
+        .join("\n");
+        let mut f = tempfile::Builder::new().suffix(".md").tempfile().unwrap();
+        f.write_all(md.as_bytes()).unwrap();
+        f.flush().unwrap();
+
+        let s = Aider.read_session(f.path()).unwrap();
+        let replies: Vec<(&str, Option<&str>)> = s
+            .turns
+            .iter()
+            .filter(|t| t.kind == MessageKind::Assistant)
+            .map(|t| (t.text.as_str(), t.model.as_deref()))
+            .collect();
+        assert_eq!(
+            replies,
+            vec![("first answer", Some("gpt-4")), ("second answer", Some("claude-sonnet-5-5"))],
+            "the main model, not the weak one, and the second banner does not rename the first reply"
+        );
+        assert!(s.turns.iter().filter(|t| t.kind == MessageKind::User).all(|t| t.model.is_none()));
     }
 }

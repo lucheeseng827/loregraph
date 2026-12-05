@@ -7,25 +7,60 @@
 
 use crate::model::{MessageKind, Turn};
 
-/// Cue phrases that mark a decision in agent chatter. Lowercased match.
+/// Phrases that state a choice on their own. Lowercased match.
+///
+/// Deliberately not here: "instead of", "rather than", "rejected", "trade-off". They appear in
+/// explanations far more often than in decisions — on a real 1,762-turn session six of the eight
+/// candidates they produced were explanations ("the reader takes a path instead of a name so…")
+/// — so they count only beside a commitment ([`COMMITMENTS`] + [`CHOICES`]). "instead of" still
+/// names what a decision supersedes ([`SUPERSEDE_CUES`]).
 const CUES: &[&str] = &[
     "we'll use",
     "let's use",
     "i'll use",
+    "we will use",
+    "we're using",
+    "we should use",
     "decided to",
+    "decided on",
+    "we decided",
     "decision:",
     "go with",
-    "going with",
+    "going with", // "keep going with year 2" is stripped of "keep going" before matching
     "switch to",
     "switching to",
-    "instead of",
-    "chose ",
-    "we should use",
-    "rejected",
-    "trade-off",
-    "tradeoff",
+    "opted for",
+    "opted to",
+    "settled on",
+    "we chose",
+    "i chose",
     "the plan is",
 ];
+
+/// Someone committing to a course of action. A decision when it is about a choice ([`CHOICES`]).
+const COMMITMENTS: &[&str] = &[
+    "i'll ", "we'll ", "let's ", "i will ", "we will ", "i'm going to", "we're going to",
+    "i'm keeping", "we're keeping", "we keep ", "i keep ",
+];
+
+/// What makes a commitment a choice between alternatives rather than a step ("I'll run the tests").
+const CHOICES: &[&str] = &[
+    "instead of", "rather than", "by default", "the default", "as default", "keep it",
+    "keeping it", "drop it", "drop the ", "stay with", "stick with", "leave it", "not use",
+    "won't use", "no longer",
+];
+
+/// The verbs that make "…, so I'll <verb>" a choice rather than the next step of the work. An
+/// allow-list: a deny-list of process verbs let every verb it did not name through ("so I'll add a
+/// test", "so I'll push it").
+const CHOICE_VERBS: &[&str] = &[
+    "use", "keep", "leave", "drop", "switch", "revert", "gate", "ungate", "show", "wrap", "stick",
+    "stay", "replace", "pick", "choose", "go", "prefer", "accept", "skip", "default",
+];
+
+/// At most this many decisions from one turn: a long reply can settle several things, but a turn
+/// that "decides" ten is a list being described, not ten decisions being made.
+const MAX_PER_TURN: usize = 3;
 
 /// A candidate decision lifted from a turn.
 #[derive(Clone)]
@@ -51,6 +86,9 @@ const NOISE_MARKERS: &[&str] = &[
     "<command-args>",
     "<local-command-stdout>",
     "<local-command-stderr>",
+    // The wrapped form of the caveat banner. `starts_with("Caveat:")` below only catches the bare
+    // one; wrapped, it used to pass as the session's first real user turn and become its title.
+    "<local-command-caveat>",
     "[Request interrupted",
 ];
 
@@ -84,27 +122,126 @@ pub fn extract(turns: &[Turn]) -> Vec<Candidate> {
         {
             continue;
         }
-        // ASCII-only case fold: preserves byte length so offsets into `lower` stay valid
-        // when slicing `t.text` (full `to_lowercase()` can change byte length, e.g. 'ẞ'→'ß',
-        // and panic). The cue phrases are all ASCII, so this matches them correctly.
-        let lower = t.text.to_ascii_lowercase();
-        if let Some(cue) = CUES.iter().find(|c| lower.contains(**c)) {
-            if let Some(sentence) = sentence_around(&t.text, &lower, cue) {
-                if sentence.split_whitespace().count() < MIN_DECISION_WORDS {
-                    continue; // bare cue, no decision content — not worth a node
-                }
-                out.push(Candidate {
-                    turn_index: t.index,
-                    text: sentence,
-                    confidence: 0.5,
-                    rationale: String::new(),
-                    rejected: Vec::new(),
-                    extractor: "deterministic-v1",
-                });
+        let mut taken = 0;
+        for sentence in prose_sentences(&t.text) {
+            if taken == MAX_PER_TURN {
+                break;
             }
+            if !is_decision(&sentence) {
+                continue;
+            }
+            if sentence.split_whitespace().count() < MIN_DECISION_WORDS {
+                continue; // bare cue, no decision content — not worth a node
+            }
+            taken += 1;
+            out.push(Candidate {
+                turn_index: t.index,
+                text: sentence.chars().take(280).collect(),
+                confidence: 0.5,
+                rationale: String::new(),
+                rejected: Vec::new(),
+                extractor: "deterministic-v1",
+            });
         }
     }
     out
+}
+
+/// A sentence that states a choice: a [`CUES`] phrase, or a commitment about a choice.
+fn is_decision(sentence: &str) -> bool {
+    // ASCII-only case fold: the cue phrases are ASCII, and it never changes byte lengths.
+    let l = unquoted(sentence)
+        .to_ascii_lowercase()
+        .replace(['\u{2019}', '\u{2018}'], "'")
+        // "keep going" is momentum, not a choice to keep anything.
+        .replace("keep going", "");
+    if l.trim_end().ends_with('?') {
+        return false; // a question asks for a decision; it does not make one
+    }
+    // "we use X" states the standing choice — at the start of a sentence or after a dash ("No —
+    // we use redb instead of sled"), not inside a clause ("the library we use is…").
+    let we_use = l.starts_with("we use ") || l.contains("— we use ") || l.contains("- we use ");
+    // A reason, then a commitment: ", so I'll ungate it", ", so we'll keep the committed one".
+    // Only when the verb chooses: "so I'll keep the committed one", not "so I'll add a test".
+    let reasoned = [", so i'll ", ", so we'll "].iter().any(|m| {
+        l.split(m).skip(1).any(|rest| {
+            let verb = rest.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+            CHOICE_VERBS.contains(&verb)
+        })
+    });
+    we_use
+        || reasoned
+        || CUES.iter().any(|c| l.contains(c))
+        || (COMMITMENTS.iter().any(|c| l.contains(c)) && CHOICES.iter().any(|c| l.contains(c)))
+}
+
+/// `s` without its quoted and backticked spans: a cue inside quotes is someone's words or a name
+/// being discussed ("that test uses \"going with Cytoscape\""), not a choice being made here.
+fn unquoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut close: Option<char> = None;
+    for c in s.chars() {
+        match close {
+            Some(end) if c == end => close = None,
+            Some(_) => {}
+            None => match c {
+                '"' => close = Some('"'),
+                '`' => close = Some('`'),
+                '\u{201C}' => close = Some('\u{201D}'),
+                _ => out.push(c),
+            },
+        }
+    }
+    out
+}
+
+/// The prose sentences of a turn, in order. Lines that are not prose — fenced or indented code, a
+/// table row, a quote — are skipped whole: a markdown table row was the only "decision" a real
+/// 1,239-turn store yielded. A line is split at `.`, `!` or `?` followed by a space, so a version
+/// ("0.4") or a file name ("main.rs") never ends a sentence.
+fn prose_sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence
+            || line.starts_with("    ")
+            || line.starts_with('\t')
+            || trimmed.starts_with('|')
+            || trimmed.starts_with('>')
+            || trimmed.starts_with('#')
+            || trimmed.matches('|').count() >= 2
+        {
+            continue;
+        }
+        // A list marker is not part of the sentence.
+        let body = trimmed
+            .trim_start_matches(['-', '*', '+'])
+            .trim_start();
+        let mut start = 0;
+        let bytes = body.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            let ends = matches!(b, b'.' | b'!' | b'?')
+                && bytes.get(i + 1).is_none_or(|n| *n == b' ');
+            if ends {
+                push_sentence(&mut out, &body[start..=i]);
+                start = i + 1;
+            }
+        }
+        push_sentence(&mut out, &body[start..]);
+    }
+    out
+}
+
+fn push_sentence(out: &mut Vec<String>, s: &str) {
+    let s = s.trim();
+    if !s.is_empty() {
+        out.push(s.to_string());
+    }
 }
 
 /// Cues that EXPLICITLY name a superseded prior choice. The text immediately after one of
@@ -144,26 +281,21 @@ pub fn superseded_subject(text_lower: &str) -> Option<String> {
     None
 }
 
-/// Extract the sentence containing the first occurrence of `cue` (case-insensitive),
-/// trimmed to a sane length.
-fn sentence_around(original: &str, lower: &str, cue: &str) -> Option<String> {
-    let at = lower.find(cue)?;
-    let start = original[..at].rfind(['.', '!', '?', '\n']).map(|i| i + 1).unwrap_or(0);
-    let rel_end = original[at..]
-        .find(['.', '!', '?', '\n'])
-        .map(|i| at + i + 1)
-        .unwrap_or(original.len());
-    let s = original[start..rel_end].trim();
-    if s.is_empty() {
-        return None;
-    }
-    Some(s.chars().take(280).collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{MessageKind, Turn};
+
+    #[test]
+    fn the_wrapped_caveat_banner_is_harness_noise_not_a_title() {
+        // Dogfood, 2026-12-05: a session whose first user record was this block was titled with
+        // it, because only the bare `Caveat:` form was recognised.
+        let wrapped = "<local-command-caveat>Caveat: The messages below were generated by the user \
+                       while running local commands. DO NOT respond.</local-command-caveat>";
+        assert!(is_low_value_turn(wrapped));
+        assert!(is_low_value_turn("Caveat: The messages below were generated by the user"));
+        assert!(!is_low_value_turn("what should the retry policy be?"));
+    }
 
     fn turn(i: usize, k: MessageKind, text: &str) -> Turn {
         Turn {
@@ -172,8 +304,77 @@ mod tests {
             text: text.to_string(),
             ts_ms: None,
             touched_files: vec![],
+            model: None,
             raw: serde_json::Value::Null,
         }
+    }
+
+    fn texts(t: &str) -> Vec<String> {
+        extract(&[turn(0, MessageKind::Assistant, t)]).into_iter().map(|c| c.text).collect()
+    }
+
+    #[test]
+    fn a_table_row_a_code_block_or_a_quote_is_not_a_decision() {
+        // Dogfood, 2026-12-05: the only decision in 1,239 turns was a markdown table row.
+        let t = "| Option | Notes |\n|---|---|\n| redb | we'll use redb for the durable store |\n\
+                 ```\nlet's use this snippet for the durable store\n```\n\
+                 > we decided to go with sled for the store last year";
+        assert!(texts(t).is_empty(), "{:?}", texts(t));
+    }
+
+    #[test]
+    fn an_explanation_with_instead_of_is_not_a_decision() {
+        let t = "The reader takes a path instead of a proc name so all three outcomes are exercised.";
+        assert!(texts(t).is_empty(), "{:?}", texts(t));
+        assert_eq!(texts("We'll hand-roll a Canvas2D renderer instead of Cytoscape, to avoid the bundle.").len(), 1);
+        assert_eq!(texts("No — we use redb instead of sled, because sled is unmaintained.").len(), 1);
+        assert!(texts("The age library we use is marked experimental by its maintainers.").is_empty());
+    }
+
+    #[test]
+    fn a_reason_then_a_commitment_is_a_decision_but_a_next_step_is_not() {
+        assert_eq!(
+            texts("The regenerated lock moves 29 packages, so I'll keep the committed one.").len(),
+            1
+        );
+        assert!(texts("The build is red on main, so I'll check the logs first.").is_empty());
+        assert!(texts("This clone is shallow, so I'll clone a deeper one to measure.").is_empty());
+        assert!(texts("If you want to keep going, I'll start from fresh main.").is_empty());
+        // From review: a next step is not a choice, whatever its verb.
+        for step in [
+            "The suite has a gap there, so I'll add a test for it.",
+            "That is stale, so I'll update the docs to match.",
+            "It is a one-character slip, so I'll fix the typo now.",
+            "CI is green, so I'll push it to the branch.",
+            "I'll look over the logs before changing anything.",
+            "I'll make it pass by fixing the fixture first.",
+            "I'll drop a note on the thread when it lands.",
+        ] {
+            assert!(texts(step).is_empty(), "{step}: {:?}", texts(step));
+        }
+    }
+
+    #[test]
+    fn a_question_or_a_quoted_cue_decides_nothing() {
+        assert!(texts("Should we go with redb for the durable store?").is_empty());
+        assert!(texts("That test uses \"going with Cytoscape\" as its decision phrase.").is_empty());
+    }
+
+    #[test]
+    fn every_decision_in_a_turn_is_found_up_to_a_cap() {
+        let t = "We'll use redb for the durable store. Then the tests. \
+                 We decided to ship attest in the release build. \
+                 Let's use age for the bundle encryption. We'll go with blake3 for the ids. \
+                 We'll use clap for the command line.";
+        let got = texts(t);
+        assert_eq!(got.len(), MAX_PER_TURN, "{got:?}");
+        assert!(got[1].starts_with("We decided"), "in order, sentence by sentence: {got:?}");
+    }
+
+    #[test]
+    fn a_version_number_does_not_cut_a_decision_short() {
+        let got = texts("We'll go with age 0.13 and drop the ssh feature entirely.");
+        assert_eq!(got, vec!["We'll go with age 0.13 and drop the ssh feature entirely."]);
     }
 
     #[test]

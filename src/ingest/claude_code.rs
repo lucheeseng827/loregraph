@@ -102,16 +102,18 @@ fn parse(path: &Path, bytes: &[u8], resume: Option<&Resume>) -> SessionSlice {
     let mut connector_version = header.connector_version.clone();
     let mut started_at_ms = header.started_at_ms;
 
+    // Lines that were not records at all. Still never fatal — but counted, so an index run that
+    // lost part of a transcript says so instead of reporting a clean read.
+    let mut unreadable_lines = 0usize;
+
     for line in lines {
-        let Ok(line) = std::str::from_utf8(line) else {
-            continue; // non-UTF-8 line: lenient, same as a torn one
-        };
-        let line = line.trim();
-        if line.is_empty() {
+        let Some(line) = super::line_text(line) else {
             continue;
-        }
-        // Lenient: a corrupt/partial line is skipped, never fatal.
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        };
+        // Lenient: a corrupt line is skipped, never fatal. (A *partial* one never reaches here —
+        // `complete_lines` holds a trailing half-written record back for the next run.)
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            unreadable_lines += 1;
             continue;
         };
 
@@ -161,6 +163,14 @@ fn parse(path: &Path, bytes: &[u8], resume: Option<&Resume>) -> SessionSlice {
             extract_message(msg, &mut text_buf, &mut touched);
         }
 
+        // Claude Code names the model on every assistant record. `<synthetic>` is its marker
+        // for a message the harness wrote itself (an API error, an interrupt), not a model.
+        let model = (typ == "assistant")
+            .then(|| v.get("message").and_then(|m| m.get("model")).and_then(|m| m.as_str()))
+            .flatten()
+            .filter(|m| !m.is_empty() && !m.starts_with('<'))
+            .map(str::to_string);
+
         let text_buf = redact::redact(&text_buf);
         turns.push(Turn {
             // Absolute, continuing the cursor's counter: node identity is
@@ -170,6 +180,7 @@ fn parse(path: &Path, bytes: &[u8], resume: Option<&Resume>) -> SessionSlice {
             text: text_buf,
             ts_ms,
             touched_files: touched,
+            model,
             raw: v,
         });
         next_index += 1;
@@ -185,6 +196,7 @@ fn parse(path: &Path, bytes: &[u8], resume: Option<&Resume>) -> SessionSlice {
             source_path: Some(path.display().to_string()),
             connector_version,
             turns,
+            unreadable_lines,
         },
         consumed,
         next_index,
@@ -279,5 +291,26 @@ mod tests {
         assert_eq!(s.turns[1].touched_files, vec!["src/store.rs"]);
         assert!(!s.turns[1].text.contains(&secret), "secret redacted");
         assert_eq!(s.turns[2].kind, MessageKind::Unknown);
+    }
+
+    #[test]
+    fn an_assistant_turn_carries_the_model_that_wrote_it() {
+        let mut f = tempfile::Builder::new().suffix(".jsonl").tempfile().unwrap();
+        writeln!(f, r#"{{"type":"user","message":{{"role":"user","content":"hi","model":"not-a-users"}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"assistant","message":{{"role":"assistant","model":"claude-fable-5-2","content":"one"}}}}"#).unwrap();
+        // a session can change models part-way; each turn says which
+        writeln!(f, r#"{{"type":"assistant","message":{{"role":"assistant","model":"claude-opus-5-5","content":"two"}}}}"#).unwrap();
+        // the harness's own message (an API error), not a model's
+        writeln!(f, r#"{{"type":"assistant","message":{{"role":"assistant","model":"<synthetic>","content":"error"}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"assistant","message":{{"role":"assistant","content":"an older record"}}}}"#).unwrap();
+        f.flush().unwrap();
+
+        let s = ClaudeCode.read_session(f.path()).unwrap();
+        let models: Vec<Option<&str>> = s.turns.iter().map(|t| t.model.as_deref()).collect();
+        assert_eq!(
+            models,
+            vec![None, Some("claude-fable-5-2"), Some("claude-opus-5-5"), None, None],
+            "a user's turn has no model, and neither does a record that names none"
+        );
     }
 }

@@ -292,8 +292,7 @@ fn resolve_scope(store: &Store, want: Option<&str>) -> (Option<String>, Option<S
             }
         }
         Some(w) => {
-            let canon = std::path::Path::new(w)
-                .canonicalize()
+            let canon = crate::paths::canonical(std::path::Path::new(w))
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| w.to_string());
             let norm = canon.replace('\\', "/");

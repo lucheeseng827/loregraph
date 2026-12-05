@@ -87,8 +87,7 @@ fn is_skippable(name: &str) -> bool {
 /// Crunch a repo directory into a [`RepoScan`]. Caps per-file symbols so a generated file
 /// can't dominate the graph.
 pub fn scan(root: &Path) -> anyhow::Result<RepoScan> {
-    let repo_label = root
-        .canonicalize()
+    let repo_label = crate::paths::canonical(root)
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "repo".to_string());

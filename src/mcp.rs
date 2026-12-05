@@ -170,8 +170,11 @@ fn checkpoint_loop(
     }
 }
 
+/// The MCP tool server itself, public so a host can serve it over a transport other than stdio —
+/// Streamable HTTP, say, with its own authorization in front. The tools and what they read and
+/// write are the same either way.
 #[cfg(feature = "mcp")]
-mod server {
+pub mod server {
     use std::sync::{Arc, Mutex};
 
     use rmcp::handler::server::router::tool::ToolRouter;
@@ -189,6 +192,9 @@ mod server {
     #[derive(Clone)]
     pub struct MemoryServer {
         store: Arc<Mutex<Store>>,
+        /// What this caller may see. Unrestricted for `lore mcp` — the local single-user server
+        /// never scopes anything; a host serving several people narrows it per caller.
+        lens: crate::lens::Lens,
         // Read by the `#[tool_handler]`-generated dispatch at runtime; the dead-code lint
         // doesn't trace into the macro-generated ServerHandler impl, so silence it.
         #[allow(dead_code)]
@@ -296,7 +302,44 @@ mod server {
         /// (There is deliberately no `new(store: Store)` convenience constructor: the server
         /// must not be the sole owner, or the checkpointer has nothing to checkpoint.)
         pub fn from_shared(store: Arc<Mutex<Store>>) -> Self {
-            Self { store, tool_router: Self::tool_router() }
+            Self::from_shared_with_lens(store, crate::lens::Lens::unrestricted())
+        }
+
+        /// [`MemoryServer::from_shared`], seen through `lens`: every tool reads only what the lens
+        /// shows — recall filters *before* ranking (see [`crate::lens`]), the neighbourhood and the
+        /// timeline drop what it hides — and a note is written only into a scope it grants.
+        ///
+        /// `memory.context` refuses under a restricted lens: the continuity brief is built from the
+        /// whole graph and does not take a lens yet, and a brief that leaked would be worse than
+        /// none. `memory.search` answers the same questions, scoped.
+        pub fn from_shared_with_lens(store: Arc<Mutex<Store>>, lens: crate::lens::Lens) -> Self {
+            Self {
+                store,
+                lens,
+                tool_router: Self::tool_router(),
+            }
+        }
+
+        /// The topic a note is filed under, held to the lens. A note's topic is its scope (see
+        /// [`Store::add_note`]), so under a restricted lens it must be one the lens grants — or,
+        /// when none is named and the lens grants exactly one, that one. Unrestricted: as asked.
+        fn note_topic(&self, asked: Option<String>) -> Result<Option<String>, McpError> {
+            if self.lens.is_unrestricted() {
+                return Ok(asked);
+            }
+            let granted = self.lens.granted();
+            match asked {
+                Some(t) if granted.contains(&t) => Ok(Some(t)),
+                Some(t) => Err(McpError::invalid_params(
+                    format!("you may not write under topic {t:?}: it is not a scope you hold"),
+                    None,
+                )),
+                None if granted.len() == 1 => Ok(granted.iter().next().cloned()),
+                None => Err(McpError::invalid_params(
+                    "name a topic: a note is filed under one of your scopes",
+                    None,
+                )),
+            }
         }
 
         #[tool(
@@ -311,6 +354,12 @@ mod server {
             &self,
             Parameters(args): Parameters<ContextArgs>,
         ) -> Result<CallToolResult, McpError> {
+            if !self.lens.is_unrestricted() {
+                return Err(McpError::invalid_request(
+                    "memory.context is not available to a scoped caller yet; use memory.search",
+                    None,
+                ));
+            }
             let req = crate::context::ContextRequest {
                 scope: args.repo,
                 focus: args.focus,
@@ -346,7 +395,17 @@ mod server {
         ) -> Result<CallToolResult, McpError> {
             let k = args.k.unwrap_or(8).min(50);
             let query = args.query.clone();
-            let res = with_store(&self.store, move |s| ask::recall(s, &query, k)).await?;
+            let lens = self.lens.clone();
+            let res = with_store(&self.store, move |s| {
+                ask::recall_with_lens(
+                    s,
+                    &query,
+                    k,
+                    &crate::intent::RetrievalPlan::baseline(),
+                    &lens,
+                )
+            })
+            .await?;
             let results: Vec<_> = res
                 .results
                 .iter()
@@ -378,7 +437,17 @@ mod server {
             Parameters(args): Parameters<TopicArgs>,
         ) -> Result<CallToolResult, McpError> {
             let topic = args.topic.clone();
-            let res = with_store(&self.store, move |s| ask::recall(s, &topic, 20)).await?;
+            let lens = self.lens.clone();
+            let res = with_store(&self.store, move |s| {
+                ask::recall_with_lens(
+                    s,
+                    &topic,
+                    20,
+                    &crate::intent::RetrievalPlan::baseline(),
+                    &lens,
+                )
+            })
+            .await?;
             let decisions: Vec<_> = res
                 .results
                 .iter()
@@ -407,11 +476,21 @@ mod server {
             Parameters(args): Parameters<RelatedArgs>,
         ) -> Result<CallToolResult, McpError> {
             let anchor = args.anchor.clone();
+            let lens = self.lens.clone();
             let found = with_store(&self.store, move |store| {
-                let res = ask::recall(store, &anchor, 1);
+                let plan = crate::intent::RetrievalPlan::baseline();
+                let res = ask::recall_with_lens(store, &anchor, 1, &plan, &lens);
                 let seed = res.results.first()?;
                 let id = seed.id.parse::<NodeId>().ok()?;
                 let (nodes, edges) = store.graph.neighbors(id, 1);
+                // The neighbourhood of a visible seed can hold hidden nodes: drop them, and every
+                // edge that touches one, so the shape of what is hidden does not show either.
+                let nodes: Vec<_> = nodes.into_iter().filter(|n| lens.can_see(n)).collect();
+                let seen: std::collections::HashSet<_> = nodes.iter().map(|n| n.id).collect();
+                let edges: Vec<_> = edges
+                    .into_iter()
+                    .filter(|e| seen.contains(&e.from) && seen.contains(&e.to))
+                    .collect();
                 let n: Vec<_> = nodes
                     .iter()
                     .map(|x| serde_json::json!({ "id": x.id.to_string(), "kind": x.kind.tag(), "label": x.label }))
@@ -440,8 +519,14 @@ mod server {
             Parameters(args): Parameters<TimelineArgs>,
         ) -> Result<CallToolResult, McpError> {
             let limit = args.limit.unwrap_or(20).min(200);
+            let lens = self.lens.clone();
             let items = with_store(&self.store, move |store| {
-                let mut nodes: Vec<_> = store.graph.nodes.values().collect();
+                let mut nodes: Vec<_> = store
+                    .graph
+                    .nodes
+                    .values()
+                    .filter(|n| lens.can_see(n))
+                    .collect();
                 nodes.sort_by(|a, b| b.first_seen_ms.cmp(&a.first_seen_ms));
                 nodes.truncate(limit);
                 nodes
@@ -473,7 +558,7 @@ mod server {
                 return Err(McpError::invalid_params("note text cannot be empty", None));
             }
             let text = text.to_string();
-            let topic = args.topic.clone();
+            let topic = self.note_topic(args.topic.clone())?;
             let noted = with_store(&self.store, move |store| {
                 store.add_note(topic.as_deref(), &text).map_err(|e| e.to_string())
             })

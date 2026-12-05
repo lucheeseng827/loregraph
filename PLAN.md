@@ -7,9 +7,10 @@
 > stated once, the architecture, the data model, the connectors, the crate stack,
 > the build order, and the risks the design owns — honest about what is deferred.
 >
-> Status: **MVP released (0.1.x); 0.2.0, the judgment seam, is current (2026-09-22)** — core
-> slice runs (`index`/`ask`/`serve`/`mcp`/`doctor`; recall quality R1–R4 + T1–T2 landed); the
-> tree is at 0.3.0, not yet released. Last updated 2026-12-04. See
+> Status: **0.4.0 is current (2026-12-05)**; 0.3.0 shipped the same morning, 0.2.0 (the
+> judgment seam) on 2026-09-22 and the MVP as 0.1.x. Core slice runs
+> (`index`/`ask`/`serve`/`mcp`/`doctor`; recall quality R1–R4 + T1–T2 landed). Last updated
+> 2026-12-05. See
 > [`ARCHITECTURE.md`](./ARCHITECTURE.md) §0 for the as-built vs design-target map.
 
 ## 0. The cut, stated once

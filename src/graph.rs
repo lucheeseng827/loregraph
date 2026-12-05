@@ -188,6 +188,21 @@ impl MemGraph {
         self.adj.get(&id).map_or(0, |v| v.len())
     }
 
+    /// The ids one hop from `id`, either direction, each once, in ascending order. No nodes
+    /// are cloned — for a caller that wants to look at a hub's neighbors, not carry them.
+    pub fn neighbor_ids(&self, id: NodeId) -> Vec<NodeId> {
+        let Some(incident) = self.adj.get(&id) else { return Vec::new() };
+        let mut out: Vec<NodeId> = incident
+            .iter()
+            .filter_map(|&ix| self.edges.get(ix))
+            .map(|e| if e.from == id { e.to } else { e.from })
+            .filter(|other| *other != id)
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// Degree counting only edges whose *other* endpoint passes `visible`.
     ///
     /// The centrality prior is `ln(1+degree)`, so a plain degree count leaks: two callers looking at
@@ -231,14 +246,60 @@ impl MemGraph {
     }
 
     /// Depth-bounded BFS neighborhood (both directions), returning cloned nodes + the
-    /// induced edges. This is the on-open `/v1/graph/neighbors` call.
+    /// induced edges. Unbounded in size: a hub (a repo node touches nearly every file) returns
+    /// its whole neighborhood. Anything that renders the result wants
+    /// [`Self::neighbors_capped`].
     pub fn neighbors(&self, start: NodeId, depth: usize) -> (Vec<Node>, Vec<Edge>) {
-        let mut nodes_out = Vec::new();
-        let mut edges_out = Vec::new();
-        let Some(&start_ix) = self.ix.get(&start) else {
-            return (nodes_out, edges_out);
-        };
+        match self.reach(start, depth) {
+            Some(ids) => self.induced(&ids),
+            None => (Vec::new(), Vec::new()),
+        }
+    }
 
+    /// [`Self::neighbors`], bounded: the seed plus at most `limit` of its neighborhood, and the
+    /// edges among what was kept. The third value is how many neighbors there were before the
+    /// cap (the seed not counted), so a caller can say "150 of 5,981" instead of showing a
+    /// part as the whole. This is the on-open `/v1/graph/neighbors` call.
+    ///
+    /// Which neighbors survive is deterministic — most recently updated first, ties by id — so
+    /// the same click shows the same nodes.
+    pub fn neighbors_capped(
+        &self,
+        start: NodeId,
+        depth: usize,
+        limit: usize,
+    ) -> (Vec<Node>, Vec<Edge>, usize) {
+        let Some(mut ids) = self.reach(start, depth) else {
+            return (Vec::new(), Vec::new(), 0);
+        };
+        let total = ids.len().saturating_sub(1);
+        if total > limit {
+            let mut rest: Vec<(i64, NodeId)> = ids
+                .iter()
+                .filter(|id| **id != start)
+                .filter_map(|id| self.nodes.get(id).map(|n| (n.last_updated_ms, *id)))
+                .collect();
+            rest.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            rest.truncate(limit);
+            ids = rest.into_iter().map(|(_, id)| id).collect();
+            ids.insert(start);
+        }
+        let (mut nodes, edges) = self.induced(&ids);
+        // The order promised: the seed, then most recently updated first. `induced` reads a
+        // set, so without this a caller showing "the first forty" shows an arbitrary forty.
+        nodes.sort_by(|a, b| {
+            (b.id == start)
+                .cmp(&(a.id == start))
+                .then(b.last_updated_ms.cmp(&a.last_updated_ms))
+                .then(a.id.cmp(&b.id))
+        });
+        (nodes, edges, total)
+    }
+
+    /// The ids within `depth` hops of `start` (both directions), `start` included. `None` when
+    /// `start` is not in the graph.
+    fn reach(&self, start: NodeId, depth: usize) -> Option<HashSet<NodeId>> {
+        let &start_ix = self.ix.get(&start)?;
         let mut visited: HashSet<NodeIndex> = HashSet::new();
         visited.insert(start_ix);
         let mut frontier = vec![start_ix];
@@ -256,26 +317,31 @@ impl MemGraph {
             frontier = next;
         }
 
-        let visited_ids: HashSet<NodeId> = visited
-            .iter()
-            .filter_map(|nx| self.g.node_weight(*nx).copied())
-            .collect();
-        for id in &visited_ids {
+        Some(
+            visited
+                .iter()
+                .filter_map(|nx| self.g.node_weight(*nx).copied())
+                .collect(),
+        )
+    }
+
+    /// Cloned nodes for `ids`, and every edge with both ends in `ids`.
+    fn induced(&self, ids: &HashSet<NodeId>) -> (Vec<Node>, Vec<Edge>) {
+        let mut nodes_out = Vec::new();
+        let mut edges_out = Vec::new();
+        for id in ids {
             if let Some(n) = self.nodes.get(id) {
                 nodes_out.push(n.clone());
             }
         }
-        // Induced edges via the adjacency index: only edges incident to a visited node, each
-        // added once (dedup by edge index — an edge is listed under both endpoints).
+        // Via the adjacency index: only edges incident to a kept node, each added once (dedup
+        // by edge index — an edge is listed under both endpoints).
         let mut seen_edge: HashSet<usize> = HashSet::new();
-        for id in &visited_ids {
+        for id in ids {
             let Some(eidxs) = self.adj.get(id) else { continue };
             for &i in eidxs {
                 let e = &self.edges[i];
-                if visited_ids.contains(&e.to)
-                    && visited_ids.contains(&e.from)
-                    && seen_edge.insert(i)
-                {
+                if ids.contains(&e.to) && ids.contains(&e.from) && seen_edge.insert(i) {
                     edges_out.push(e.clone());
                 }
             }
@@ -414,6 +480,51 @@ mod tests {
         let (ns, es) = g.neighbors(bi, 1);
         assert_eq!(ns.len(), 3, "decision + both neighbors");
         assert_eq!(es.len(), 2);
+    }
+
+    #[test]
+    fn a_hub_neighborhood_is_capped_and_says_how_much_it_left_out() {
+        let mut g = MemGraph::new();
+        let repo = Node::new(NodeKind::Repo, "repo", "repo", 1);
+        let hub = repo.id;
+        g.upsert_node(repo);
+        let mut files = Vec::new();
+        for i in 0..50i64 {
+            let f = Node::new(NodeKind::File, &format!("f{i}.rs"), format!("f{i}.rs"), 100 + i);
+            files.push(f.id);
+            g.upsert_node(f);
+            g.upsert_edge(Edge::new(hub, files[i as usize], EdgeKind::Produced));
+        }
+        // one edge between two of the newest files, and one reaching back to the oldest
+        g.upsert_edge(Edge::new(files[49], files[48], EdgeKind::Produced));
+        g.upsert_edge(Edge::new(files[49], files[0], EdgeKind::Produced));
+
+        let (ns, es, total) = g.neighbors_capped(hub, 1, 10);
+        assert_eq!(total, 50, "the count is of the whole neighborhood, not the kept part");
+        assert_eq!(ns.len(), 11, "the seed plus the cap");
+        let kept: HashSet<NodeId> = ns.iter().map(|n| n.id).collect();
+        assert!(kept.contains(&hub), "the seed is always kept");
+        for id in &files[40..] {
+            assert!(kept.contains(id), "the most recently updated neighbors are the ones kept");
+        }
+        assert!(
+            es.iter().all(|e| kept.contains(&e.from) && kept.contains(&e.to)),
+            "no edge dangles off the kept set"
+        );
+        assert_eq!(es.len(), 11, "10 hub edges + the one between two kept files");
+
+        let again: HashSet<NodeId> =
+            g.neighbors_capped(hub, 1, 10).0.iter().map(|n| n.id).collect();
+        assert_eq!(kept, again, "the same click shows the same nodes");
+        assert_eq!(ns[0].id, hub, "the seed leads");
+        let order: Vec<NodeId> = ns[1..].iter().map(|n| n.id).collect();
+        let newest_first: Vec<NodeId> = files.iter().rev().take(10).copied().collect();
+        assert_eq!(order, newest_first, "then the neighbors, most recently updated first");
+
+        // under the cap it is exactly `neighbors`
+        let (ns, es, total) = g.neighbors_capped(hub, 1, 500);
+        assert_eq!((ns.len(), es.len(), total), (51, 52, 50));
+        assert_eq!(g.neighbors_capped(12345, 1, 10).2, 0, "an unknown seed is empty");
     }
 
     #[test]

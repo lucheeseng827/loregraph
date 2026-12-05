@@ -92,18 +92,25 @@ fn evidence(store: &Store, id: NodeId, score: f32, why: &'static str) -> Option<
     let n = store.graph.get(id)?;
     // Return the distilled summary (T2) — a few tokens — not the full body; full detail is a
     // drill-down via `/v1/node/{id}`. Fall back to a body slice, then the label.
+    // A file is labelled by its basename (the name index matches on it), but eight `main.rs`
+    // are eight different files: show the repo-relative path, and a symbol's file beside it.
+    let label = match (n.kind, n.attrs.get("path"), n.attrs.get("file")) {
+        (NodeKind::File, Some(p), _) if !p.is_empty() => p.clone(),
+        (NodeKind::Symbol, _, Some(f)) if !f.is_empty() => format!("{} ({f})", n.label),
+        _ => n.label.clone(),
+    };
     let snippet = if !n.summary.is_empty() {
         n.summary.clone()
     } else if !n.body.is_empty() {
         snippet(&n.body, 240)
     } else {
-        n.label.clone()
+        label.clone()
     };
     Some(Evidence {
         id: id.to_string(),
         score,
         kind: format!("{:?}", n.kind),
-        label: n.label.clone(),
+        label,
         snippet,
         why,
         provenance: n.provenance.clone(),
@@ -312,14 +319,29 @@ pub fn recall_with_lens_at(
         // Served by the graph's inverted label index: a range lookup per query term, against
         // the previous full scan that lowercased all ~24.7k labels into a fresh `String` each,
         // per query. Only the matched ids are visited, so the pass now costs what it returns.
-        let mut lexical: Vec<NodeId> = if plan.code_atoms {
-            tokens_lc.iter().flat_map(|t| store.graph.labels.matching(t)).collect()
-        } else {
-            Vec::new()
-        };
-        lexical.sort_unstable();
-        lexical.dedup(); // one node can carry several query terms
-        for id in lexical {
+        //
+        // Scaled by how much of the question the name answers: a node matching one term of five
+        // is not as good a hit as one matching all of them. Unscaled, every code atom that shared
+        // any one word with a question tied at the same score — eight `main.rs` at 0.280, above
+        // the turns that actually answered it (dogfood, 2026-12-05).
+        let informative: Vec<&String> =
+            tokens_lc.iter().filter(|t| !STOPWORDS.contains(&t.as_str())).collect();
+        let terms = if informative.is_empty() { tokens_lc.iter().collect() } else { informative };
+        let mut hits: HashMap<NodeId, usize> = HashMap::new();
+        if plan.code_atoms {
+            for t in &terms {
+                let mut ids: Vec<NodeId> = store.graph.labels.matching(t).collect();
+                ids.sort_unstable();
+                ids.dedup(); // a term counts once per node
+                for id in ids {
+                    *hits.entry(id).or_default() += 1;
+                }
+            }
+        }
+        let mut lexical: Vec<(NodeId, usize)> = hits.into_iter().collect();
+        lexical.sort_unstable(); // HashMap order is reseeded per call; scoring must not depend on it
+        for (id, matched) in lexical {
+            let coverage = matched.min(terms.len()) as f32 / terms.len().max(1) as f32;
             let Some(n) = store.graph.get(id) else { continue };
             if !lens.can_see(n) {
                 continue;
@@ -328,7 +350,7 @@ pub fn recall_with_lens_at(
                 continue; // already covered by semantic seed pass
             }
             let rec = recency_boost(now, n.last_updated_ms);
-            let s = (w.lexical_base + w.lexical_recency * rec) * kw(n.kind)
+            let s = (w.lexical_base + w.lexical_recency * rec) * kw(n.kind) * coverage
                 + centrality_prior(store, n.id, w.centrality, lens);
             bump(&mut scored, n.id, s, "lexical");
         }
@@ -455,6 +477,15 @@ fn finalize(
     RecallResult { query: query.to_string(), degraded, results, intent, routed_by }
 }
 
+/// Question words that name nothing. A code atom matched only on one of these is not an answer.
+const STOPWORDS: &[&str] = &[
+    "the", "and", "for", "are", "was", "were", "did", "does", "do", "we", "our", "us", "you",
+    "what", "why", "how", "when", "where", "which", "who", "is", "it", "its", "in", "on", "of",
+    "to", "a", "an", "at", "by", "be", "this", "that", "with", "about", "from", "or", "as", "so",
+    "can", "should", "would", "could", "there", "here", "any", "all", "not", "no", "yes", "me",
+    "my", "i", "decide", "decided", "use", "used", "using", "pick", "picked", "chose",
+];
+
 /// Lowercased alphanumeric tokens, length > 1 — the same rule the embedder uses, so lexical
 /// and semantic paths agree on what a "term" is.
 fn lex_tokens(text: &str) -> Vec<String> {
@@ -572,6 +603,7 @@ mod tests {
             started_at_ms: Some(1000),
             source_path: None,
             connector_version: None,
+            unreadable_lines: 0,
             turns: turns
                 .iter()
                 .enumerate()
@@ -581,6 +613,7 @@ mod tests {
                     text: t.to_string(),
                     ts_ms: Some(1000 + i as i64),
                     touched_files: vec![],
+                    model: None,
                     raw: serde_json::Value::Null,
                 })
                 .collect(),
@@ -668,10 +701,32 @@ mod tests {
         let file = res
             .results
             .iter()
-            .find(|e| e.label == "payment_gateway.rs")
-            .expect("the File node surfaces for a direct name query");
+            .find(|e| e.label == "src/payment_gateway.rs")
+            .expect("the File node surfaces for a direct name query, by its repo-relative path");
         assert_eq!(file.why, "lexical");
         assert!(!res.degraded);
+    }
+
+    /// Dogfood, 2026-12-05: a question about a session returned eight files tied at 0.280 "via
+    /// lexical" — each matched one word of the question — and no turn.
+    #[test]
+    fn a_name_matching_one_word_of_a_question_does_not_bury_the_turn_that_answers_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let mut s = sess(
+            "s1",
+            &[(MessageKind::Assistant, "The release checklist for evald: tag, publish the crate, then the image.")],
+        );
+        s.turns[0].touched_files =
+            (0..8).map(|i| format!("crates/c{i}/src/main.rs")).collect();
+        store.ingest_session(&s).unwrap();
+
+        let res = recall(&store, "what is the release checklist in main", 10);
+        assert_eq!(res.results[0].kind, "Turn", "{:#?}", res.results);
+        let files: Vec<&str> =
+            res.results.iter().filter(|e| e.kind == "File").map(|e| e.label.as_str()).collect();
+        let distinct: std::collections::BTreeSet<&&str> = files.iter().collect();
+        assert_eq!(distinct.len(), files.len(), "each file reads as itself: {files:?}");
     }
 
     #[test]

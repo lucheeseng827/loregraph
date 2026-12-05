@@ -11,6 +11,8 @@
 # Ships the default (air-gap) feature set PLUS `mcp`: rmcp + schemars are pure Rust with no C
 # and no network at rest, so the fully-static musl link and the air-gap property are unchanged,
 # and `lore mcp` in the image is a real server rather than a printout of its own tool contract.
+# `attest` (ed25519) and `encrypt` (age, post-quantum recipients) are the same: pure Rust, so the
+# image can verify a signed bundle and open one sealed to it, like the release archives.
 # `neural` / `byo-llm` stay opt-in (they add weight or network); `index-hnsw` stays off until its
 # full-rebuild-per-changed-vector behaviour on re-index is fixed.
 
@@ -19,7 +21,7 @@ RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY . .
 # Alpine's host target is *-unknown-linux-musl → a fully static binary by default.
-RUN cargo build --release --bin lore --features mcp && \
+RUN cargo build --release --bin lore --features mcp,attest,encrypt && \
     strip target/release/lore
 
 FROM gcr.io/distroless/static-debian12:nonroot

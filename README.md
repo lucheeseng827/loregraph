@@ -18,7 +18,12 @@ model what was already decided.
 [![Image size](https://img.shields.io/docker/image-size/mancube/loregraph?sort=semver&label=image)](https://hub.docker.com/r/mancube/loregraph)
 [![Platforms](https://img.shields.io/badge/platform-linux%20%7C%20macOS%20%7C%20windows-informational)](https://github.com/lucheeseng827/loregraph/releases)
 
-**Status: released.** The current release is **0.3.0** (2026-12-05). `main` may be ahead of
+![The loregraph canvas replaying a repository's history: a timeline slider across nine days with bars coloured by agent, the memory graph as of 6 November with sessions ringed in their agent's colour, a card for the current commit, and an overview panel totalling commits, files touched, lines added, authors and each agent's models.](docs/images/canvas-timeline.png)
+
+<sub>`lore serve`: the memory graph on a canvas, replayed over time, every node tied to the
+session and commit it came from. More in [What it looks like](#what-it-looks-like).</sub>
+
+**Status: released.** The current release is **0.4.0** (2026-12-05). `main` may be ahead of
 it, so what `main` documents may not be in the release you install. Each tagged release
 publishes:
 - `lore` binaries: static-musl builds for Linux (`x86_64`, `aarch64`), macOS
@@ -175,6 +180,30 @@ does not cannibalize them; they compose.
 The composition is: MCPdef in front, loregraph behind, loregraph reading recall / evald
 output as additional sources.
 
+## What it looks like
+
+`lore serve` puts the graph on a canvas in your browser, served by the binary itself. The
+timeline, the commit card and the agent markers are new in 0.4.0. The repository in the
+pictures is a small synthetic one, built for the screenshots.
+
+**Who did what.** Sessions, turns and decisions wear a ring in their agent's colour, and a
+session its badge. The dashed links are hand-offs: a session that continues one run by a
+different agent. The panel on the right names the agent and the model that wrote the turns.
+
+![The canvas showing a repository's memory graph: three Claude Code sessions, one Codex session and one aider session, each ringed in its agent's colour and joined by dashed hand-off links. An overview panel lists sessions, turns and models per agent; a details panel shows the Codex session's agent, model and provenance.](docs/images/canvas-agents.png)
+
+**What happened, in order.** The timeline replays the dated history — commits, sessions,
+turns, decisions — and the canvas shows the graph as of the moment the slider is on. The
+overview keeps a running total of what the period has covered so far.
+
+![The timeline replay part-way through: a slider across nine days with bars coloured by agent, the graph as of 6 November, a card beside the current commit, and an overview panel totalling 8 commits, 15 files touched and 228 lines added, with the most changed files, the authors and each agent's models.](docs/images/canvas-timeline.png)
+
+**Why a commit was made.** The commit under the cursor gets a card: who, when, the subject
+and its size. "More" adds the rest of the message and the paths it changed — a summary on
+purpose, not the diff.
+
+![A commit card opened to its longer form: hash, author and date, the subject "Add a write-ahead log in front of the store", 2 files and 27 lines added, the body of the commit message, and the two paths it changed.](docs/images/canvas-commit-card.png)
+
 ## Install
 
 Every channel ships the **default build** — pure-Rust, static, zero Python/C/ML/network deps.
@@ -281,6 +310,30 @@ lore export --scope authored            # just the part no re-index could rebuil
 #                                         your notes, your intent labels, your trained head
 #    Embeddings are rebased to the importer's own embedder, so a bundle is portable even when
 #    the two sides run different ones (`--with-vectors` carries them for your own 2nd machine).
+
+# 3e. share it with a peer — scrubbed, and sealed to them                    ✅ new in 0.4.0
+lore keygen ~/.lore-identity           # the peer, once: prints their age1pq1… recipient
+lore export --share --encrypt-to age1pq1… --out for-bob.lorebundle
+lore import for-bob.lorebundle --identity ~/.lore-identity
+#    --share pseudonymizes before anything is written: emails, IPs, phone numbers, URL
+#    credentials, secrets, home paths and the usernames they reveal, commit authors; node ids
+#    are re-keyed, transcript paths dropped, vectors refused (they can be inverted to text).
+#    Pseudonyms are keyed per share; `--share-key FILE` keeps them stable across shares.
+#    It is pattern-based: a first name or codename in prose survives. Read before forwarding.
+#    --encrypt-to takes a recipient or a file of them (a team list) and writes standard age,
+#    so the `age` CLI (1.3+) opens it too. Post-quantum (ML-KEM-768 + X25519); a modified file is
+#    refused before anything reaches the store. Sign it as well with `lore attest sign`.
+
+# 3f. move your whole memory to a new machine of your own                     ✅ new in 0.4.0
+lore keygen ~/.lore-identity                 # on the NEW machine: prints its age1pq1… recipient
+lore export --with-vectors --encrypt-to age1pq1… --out move.lorebundle   # on the OLD one
+lore import move.lorebundle --identity ~/.lore-identity                  # on the new one
+#    Every node and edge, every session the old machine ingested, its vectors, your notes,
+#    intent labels and trained head: the new machine answers exactly as the old one did, and
+#    keeps indexing its own work on top (even `lore index --full` keeps what was imported).
+#    Not carried: the transcript files themselves and the old machine's read cursors (the memory
+#    built from them travels, the files stay put), and deletions: a merge is a union, so a
+#    `forget` on one machine does not reach the other. A bundle from 0.3.0 imports into 0.4.
 
 # 4. let the agent recall it itself — over MCP (stdio)            ✅ works today, in the release build
 #    (building from source? add --features mcp; the published binaries already have it)

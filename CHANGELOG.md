@@ -6,6 +6,221 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-05
+
+Sharing memory, and seeing where it came from. A bundle can now be scrubbed for a peer
+(`--share`) and sealed to its recipients (`lore keygen`, `--encrypt-to`); a whole memory moves to
+a new machine of your own and answers there exactly as it did; the MCP server can be served to
+more than one person through a lens; the canvas replays the timeline and says which agent and
+which model wrote each turn; and a store can be kept encrypted at rest by an embedder that
+supplies the cipher.
+
+### Added
+
+- **Moving your whole memory to a new machine is documented and tested.** README §3f gives the
+  recipe: `lore export --with-vectors --encrypt-to <new machine>`, then `lore import --identity`.
+  `tests/machine_move.rs` holds it to what a move promises: the new machine recalls exactly what
+  the old one did, the intent labels and trained head arrive intact, a `lore index --full` there
+  keeps what was imported, and a bundle the 0.3.0 release wrote
+  (`tests/fixtures/lore-0.3.0-bundle.jsonl`) still imports whole. Transcript files, read cursors
+  and deletions do not travel, and the README says so.
+- **A store an embedder keeps encrypted at rest: `lore::at_rest`.** `Store::open_at_rest` takes an
+  `AtRest` implementation.
+  - `graph.redb` is read and written through the `redb::StorageBackend` it builds.
+  - Each WAL record is sealed before it is framed, and opened on replay, bound to its
+    `RecordPlace`: the log's generation (kept in the database, moved on in the same commit as
+    every checkpoint) and its index in the log. A record whose checksum holds but which does not
+    open at its place stops the open: that is the wrong key, tampering, or a record moved, copied
+    or brought back from an older log, never a torn tail.
+  - The CLI ships no cipher. Every plain open (`lore index`, `ask`, `mcp`, a read-only snapshot)
+    refuses a sealed store by name, recognised by `at_rest::MAGIC`, instead of reporting a corrupt
+    database. A sealed open refuses a plain store.
+
+- **The MCP server can be served to more than one person.** `mcp::server` is public, and
+  `MemoryServer::from_shared_with_lens` sees the graph through a `lens::Lens`: `memory.search`
+  and `memory.recall_decision` recall through it (filtered before ranking), `memory.related` and
+  `memory.timeline` drop what it hides, and `memory.note` files a note only under a topic the lens
+  grants — a note's topic is its scope. `memory.context` refuses under a restricted lens until the
+  continuity brief takes one. `lore mcp` is unchanged: its lens is unrestricted.
+- **A backup you can hand to a peer: `lore export --share`.** A bundle used to carry everything
+  the store did — absolute paths with your username in them, commit authors' names and emails,
+  native session ids, whatever an agent had echoed into a transcript. `--share` scrubs before
+  anything is written:
+  - emails, IPv4/IPv6 addresses, international phone numbers, credentials in URLs and secrets
+    are replaced with typed tokens (`<pii:email:…>`); home directories become `~` and the
+    username they revealed is hunted down elsewhere in the text too;
+  - commit authors and `Name <address>` trailers become stable pseudonyms (`person-…`), native
+    session ids `session-…`; transcript paths are dropped;
+  - every node id is re-keyed, so nothing in the bundle can be matched to a node in your store;
+  - vectors are refused — an embedding can be inverted back to approximate text.
+
+  Pseudonyms are keyed BLAKE3 (48 bits shown) under a random per-share key, so they cannot be
+  reversed by hashing a guess; `--share-key FILE` (owner-only, written once the export succeeds,
+  a warning if others can read it) keeps them stable across shares to the same peer. Learned
+  names are matched in any case and spacing, and a share whose names cannot be matched is
+  refused rather than written. The manifest records the profile (`share-v1`) and what was
+  removed, and both `export` and `import` print it with the one warning that matters: this is
+  pattern-based, so a first name, a customer or a codename in prose survives. `--source` is
+  written as given. Your own store is not touched.
+- **Sealed to its recipients: `lore keygen`, `--encrypt-to`, `--identity`.** `lore keygen FILE`
+  writes a post-quantum age identity (X-Wing: ML-KEM-768 + X25519; 0600, never overwritten)
+  and prints the `age1pq1…` recipient to hand out. `lore export --encrypt-to` takes recipients
+  or a file of them (a team list), and `lore import --identity` opens the result — standard age
+  v1, so the `age` CLI (1.3+) can too. A wrong identity, a missing one, or a single flipped bit
+  is refused before anything reaches the store. Classic `age1…` and `ssh-` keys are refused
+  with a pointer to `lore keygen` (the ssh path would pull in `rsa`, RUSTSEC-2023-0071).
+- **Release binaries can verify a signature and open a sealed bundle.** The archives, the
+  Homebrew formula and the Docker image are built with `--features mcp,attest,encrypt`; an
+  installed `lore attest verify` used to stop at exit 2, "this build has no signature support".
+  All pure Rust — the static musl, air-gap build is unchanged — at +0.6 MB (7.8 → 8.4 MB,
+  stripped, x86_64 Linux). `make install-mcp` builds the same set.
+
+- **Which agent, and which model.** A memory built from more than one agent used to look like
+  one agent's: every session was the same dot.
+  - **The model is now read.** Each assistant turn records the model that wrote it — from the
+    record itself for Claude Code, from the last context record for Codex, from the
+    `> Model:` / `> Main model:` banner for aider — and each session lists the models it
+    used with a turn count. Per turn, because a session can switch models part-way.
+    Transcripts already indexed are skipped by an ordinary run, so reading their models takes
+    `lore index --full`; until then the canvas says "model not recorded", not a guess.
+  - **On the canvas**, sessions, turns and decisions wear a ring in their agent's colour and
+    a session its two-letter badge; a row of agent chips is the legend and switches each
+    agent's work off and on; the details panel and the event card name the agent and model.
+  - **A hand-off** — a session that continues one run by a different agent — is drawn as a
+    dashed, bright link.
+  - **On the timeline**, the density bars are stacked by agent, and the Overview's running
+    totals gain an Agents block: sessions and turns per agent, the models each ran, and the
+    commits made while its sessions were open. That last number is *during*, not *by*: git
+    records an author, not an agent.
+  - `GET /v1/summary` and `GET /v1/history/context` return `agents`; `GET /v1/history`
+    events carry `agent` and `model`; turn nodes carry `agent`, `role` and `model`
+    attributes and session nodes `models`.
+
+- **A timeline replay on the canvas.** A Timeline button opens a bar under the graph: a
+  slider across the whole dated history with the events' density drawn over it, play / pause,
+  step, and a speed. The canvas shows the graph *as of the moment the slider is on* — the
+  last 15 to 500 commits, sessions, turns and decisions, each with the files and symbols it
+  touched — and playing moves that moment forward one event at a time, with a ring on each
+  node as it arrives. Scrubbing backward is the same thing in reverse.
+
+  The replay can be cut to a **period**: the last 24 hours, 3, 7, 14 or 30 days — counted
+  back from the newest event, so an old graph's "last 7 days" is not an empty week — or any
+  two moments typed into from / to. The slider, the counter and playback then cover only
+  that period.
+
+  Behind it, `GET /v1/history` (every dated event, oldest first) and
+  `GET /v1/history/frame?since=&until=&tail=&fanout=` (the graph as of a moment).
+
+  *What it does not show:* the code itself changing. A file or symbol node carries the time
+  `lore index` read it, not the commit that created it, so they appear in a frame as what an
+  event touched and never as events of their own.
+- **Commits carry their message, their size and their author.** `lore index` now records, per
+  commit, the whole message (redacted, then cut to 4,000 bytes), how many files it changed, the
+  first 40 of their paths — so a file the commit deleted is still named — and the lines added
+  and removed, and links each commit to a `person` node for whoever wrote it — the author
+  name as git has it; no email is read. "What has this person been changing" is now a walk
+  from one node. Graphs indexed before this have none of it until `lore index` runs again,
+  and everything that shows these numbers says so rather than printing zero.
+- **A commit card on the canvas.** The commit under the replay's cursor — or any commit you
+  click — gets a card beside its node: hash, author, date, subject, files changed and
+  `+added −removed`. "More" adds the rest of the message and the first dozen paths. It is a
+  summary on purpose; the diff itself is not shown. A commit's message and path list are sent
+  only by `GET /v1/node/{id}`; graph, neighbor and frame responses leave them out.
+- **The replay's running totals, in the Overview panel.** While the timeline is open the
+  panel leads with what the period has covered up to the cursor: commits, files touched,
+  lines added and removed, sessions, turns and decisions, the most changed files and who
+  made the commits — from `GET /v1/history/context?since=&until=`.
+- **The side panels resize.** Drag the inner edge of the details panel or the overview (or
+  focus it and use the arrow keys; double-click to reset). The width is remembered.
+- **The canvas says which build it is.** The logo and the version now sit beside the name in
+  the header (hover for the features the binary was built with), from `GET /v1/version`.
+  The logo is also the tab's icon.
+- **Back and forward on the canvas.** Opening one node after another used to leave no way
+  back to the one before. The header now has ← and → (also Alt+← / Alt+→) that step through
+  the nodes you opened, re-open each one's panel, and center the view on it. Opening a node
+  any other way drops whatever was ahead, as a browser does.
+- **An Overview panel, and `GET /v1/summary` behind it.** How many nodes of each kind the
+  graph holds and the most connected few of each — files, commits, symbols, sessions — each
+  one a click away. It counts the whole store: the canvas boots with 400 nodes of a graph
+  that may hold a hundred thousand, and its filter chips can only describe those 400.
+
+### Fixed
+
+- **A record written after a crash's torn WAL tail survives the next crash.** Replay stopped at a
+  torn frame but left it on disk, and the log was appended after it, so the next replay, which
+  stops at the same place, dropped everything written since. A read-write open now cuts the log
+  back to its last intact record first.
+- **A log whose write failed takes nothing more until the store is reopened.** A failed append
+  could leave part of a frame on disk; a later append landed behind it, where no replay reaches.
+  The log now refuses further appends after a failed write, and the reopen's replay settles it.
+- **A question about a conversation is answered by the conversation, not by file names.** The
+  exact-name pass gave every code atom matching *any one* word of a question the same score, so
+  "what was the release checklist in main" returned eight `main.rs` tied at 0.280 above the turn
+  that answered it. A name now scores by the share of the question's informative words it
+  matches. Files read as their repo-relative path (`crates/c3/src/main.rs`) and symbols with
+  their file, so eight `main.rs` are eight results, not one repeated.
+- **Decisions are found sentence by sentence, and explanations are no longer decisions.** On a
+  real 1,794-turn session the extractor went from 8 candidates (two of them decisions) to 6
+  (all of them). "instead of", "rather than", "rejected" and "trade-off" no longer count on their
+  own: they mostly explain. A commitment about a choice does ("I'll keep it rather than…"), and so
+  does a reason followed by a choosing verb (", so I'll ungate it", "…, so I'll keep the
+  committed one") — but not by a next step ("so I'll add a test", "so I'll check the logs"). Every
+  sentence of a turn is checked (up to three decisions a turn), and table rows, code blocks,
+  quotes, headings, questions and quoted phrases are skipped — the only decision a 1,239-turn
+  dogfood store yielded was a markdown table row.
+- **Windows paths read as typed.** Repos and files resolved to the verbatim `\\?\C:\…` form,
+  which the brief's header printed and which did not prefix-match the `C:\…` paths transcripts
+  record; the prefix is now dropped wherever the plain form means the same. Repo-relative paths
+  are `/`-separated on every OS (`store::tests::canon_is_resolved_once_per_path` failed on
+  Windows because they were not).
+- **A read no longer creates the store it reads.** `lore intent classify`, `lore ask` and the
+  other read commands, run where there is no store, answered from an empty one and left an empty
+  `.lore/` behind; they now use a scratch directory that is removed when they exit.
+- **The timeline replays further back.** `lore index` and `lore watch` keep the newest 2,000
+  commits as Commit nodes (was 400, a few weeks of an active repo), and `--history N` sets it —
+  `0` for all. Sessions are anchored against at least as many.
+
+- **A transcript's encoding no longer costs it its memory.** A UTF-8 byte-order mark made the
+  first record of a Claude Code or Codex file unparseable, and one invalid byte made an aider
+  history — every session in the repo — fail to read at all. Both are now decoded leniently
+  (a bad byte becomes U+FFFD in that turn only).
+- **Lines that are not records are counted, not silently dropped.** `lore index` names each
+  transcript with unreadable lines and the total, so a truncated or corrupted file shows up;
+  a well-formed record of a type lore does not know is not counted against it.
+- **A session is no longer titled with the local-command caveat.** The wrapped
+  `<local-command-caveat>` form passed as the first user turn; it is now harness noise like
+  the bare `Caveat:` one.
+- **A summary no longer stops at "The 0."** A sentence ends at `.`, `!` or `?` followed by a
+  space or the end of the text, not inside a version number or a file name.
+- A skipped file's error now prints its whole cause chain.
+
+- **A commit's file count no longer includes directories.** A tree diff reports every
+  directory on the way down to a changed file as a change of its own, so a commit that
+  touched `src/orders/wal.rs` was recorded as changing `src`, `src/orders` and the file:
+  three paths, a count of three, and two of them folders. `files_changed` and
+  `changed_paths` now hold files only. The file links on the graph were never affected.
+  Counts already in a graph are corrected the next time `lore index` reads the repository.
+- **The canvas header no longer wraps three deep.** The kind and agent chips have a line of
+  their own under the controls; beside the search box they squeezed it to a few words.
+- **A commit body reads as paragraphs in the card.** It is hard-wrapped at 72 columns for a
+  terminal, and in a narrower card every line broke twice; plain paragraphs are now joined
+  and wrapped once, while lists, indented blocks and trailers keep their lines.
+- **Clicking a hub node no longer hangs the canvas.** `GET /v1/graph/neighbors` returned a
+  node's whole neighborhood, and a repo node's is most of the graph — one click on this
+  repository's took the canvas from 400 nodes to 5,982, and the layout, which compared every
+  node with every other on every frame, stopped the page. The endpoint now takes `limit`
+  (default 200, max 2000), keeps the most recently updated neighbors, and returns `total` so
+  a part is never shown as the whole; the canvas asks for 150 per click and the panel says
+  "150 of 5,981 neighbors on the canvas". The layout now cools to a stop instead of running
+  forever, samples repulsion past a per-frame budget, and opens a neighborhood out from the
+  node you clicked instead of on top of the center.
+
+  *For anyone calling the endpoint:* a neighborhood larger than 200 is now cut to 200 unless
+  you pass `limit`. `MemGraph::neighbors` and the MCP `memory.related` tool are unchanged.
+- **The empty red bar under the canvas header is gone.** The error banner is `hidden` until
+  there is something to say, but its `display: flex` overrode the attribute, so it showed
+  permanently, empty, and its × did nothing.
+
 ## [0.3.0] — 2026-12-05
 
 Everything since 0.2.0, in one release. Each part below says what it adds, newest first.

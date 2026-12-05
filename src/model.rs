@@ -269,12 +269,22 @@ impl Edge {
 pub fn summarize(body: &str) -> String {
     const MAX: usize = 180;
     let flat: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
-    // First sentence end that falls within the cap.
-    let sentence_end = flat
-        .char_indices()
-        .take(MAX)
-        .find(|(_, c)| matches!(c, '.' | '!' | '?'))
-        .map(|(i, c)| i + c.len_utf8());
+    // First sentence end that falls within the cap. A terminator only ends a sentence when what
+    // follows is a space or the end of the text: otherwise the dot in a version, a decimal or a
+    // file name ("0.3.0", "3.14", "main.rs") cut the summary to "The 0.".
+    let chars: Vec<(usize, char)> = flat.char_indices().take(MAX).collect();
+    let sentence_end = chars
+        .iter()
+        .enumerate()
+        .find(|(k, (i, c))| {
+            matches!(c, '.' | '!' | '?')
+                && match chars.get(k + 1) {
+                    Some((_, next)) => *next == ' ',
+                    // Past the cap we cannot see the next char, so only the true end counts.
+                    None => i + c.len_utf8() == flat.len(),
+                }
+        })
+        .map(|(_, (i, c))| i + c.len_utf8());
     if let Some(e) = sentence_end {
         return flat[..e].to_string();
     }
@@ -357,6 +367,12 @@ pub struct Turn {
     pub ts_ms: Option<i64>,
     /// Repo-relative paths this turn edited (parsed from tool_use effects).
     pub touched_files: Vec<String>,
+    /// The model that wrote this turn, as the agent's transcript names it
+    /// (`claude-fable-5-2`, `gpt-5-codex`). Per turn, not per session: a session can switch
+    /// models part-way. `None` for a turn nobody's model wrote — a user's — and wherever the
+    /// transcript does not say.
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(skip)]
     pub raw: serde_json::Value,
 }
@@ -372,6 +388,11 @@ pub struct CanonicalSession {
     pub source_path: Option<String>,
     pub connector_version: Option<String>,
     pub turns: Vec<Turn>,
+    /// Lines in the slice that could not be read as a record at all (not JSON once decoded).
+    /// They are skipped — ingest never fails a session over one — but counted, so `lore index`
+    /// can say a transcript was read in part instead of reporting it as read.
+    #[serde(default)]
+    pub unreadable_lines: usize,
 }
 
 #[cfg(test)]
@@ -414,6 +435,18 @@ mod tests {
         assert!(s.ends_with('…'), "marked as truncated");
         // empty stays empty
         assert_eq!(summarize(""), "");
+    }
+
+    #[test]
+    fn summarize_does_not_end_a_sentence_inside_a_version_or_a_file_name() {
+        // Dogfood, 2026-12-05: a turn about a release read "The 0." in recall and the brief.
+        assert_eq!(
+            summarize("The 0.3.0 release ships retention. It also adds the daemon."),
+            "The 0.3.0 release ships retention."
+        );
+        assert_eq!(summarize("Edit main.rs and store.rs, then run it."), "Edit main.rs and store.rs, then run it.");
+        assert_eq!(summarize("Pi is 3.14 roughly"), "Pi is 3.14 roughly");
+        assert_eq!(summarize("Done!"), "Done!");
     }
 
     #[test]

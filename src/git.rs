@@ -39,7 +39,30 @@ pub struct CommitMeta {
     /// Repo-relative paths changed vs the first parent, forward-slashed. Empty when mined
     /// without diffs (see [`timeline`]) or for an unreadable diff.
     pub changed: Vec<String>,
+    /// The whole commit message, subject included, trimmed — and **uncut**. Whoever stores it
+    /// redacts first and shortens after ([`cap_message`]): cutting first can take the closing
+    /// line off a pasted key block, and a redactor that matches whole blocks then misses it.
+    pub message: String,
+    /// The size of the change vs the first parent. `None` when mined without diffs or when
+    /// the diff could not be read — unknown, which is not the same as zero.
+    pub stats: Option<DiffStat>,
 }
+
+/// What `git show --shortstat` prints: how big a commit was.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiffStat {
+    /// Files whose lines were counted. Binary files change a commit without adding to this.
+    pub files: u64,
+    pub insertions: u64,
+    pub deletions: u64,
+}
+
+/// Longest commit message stored, in bytes — a message is context for a reader, not an
+/// archive of a pasted log.
+pub const MESSAGE_CAP: usize = 4000;
+
+/// How many of a commit's changed paths are stored on it.
+pub const CHANGED_PATHS_CAP: usize = 40;
 
 /// A repo's mined git history, **sorted newest commit first** by commit time.
 pub struct History {
@@ -168,24 +191,53 @@ fn mine_inner(root: &Path, cap: usize, with_diffs: bool) -> anyhow::Result<Histo
                 .ok()
                 .and_then(|m| m.lines().next().map(|l| String::from_utf8_lossy(l).trim().to_string()))
                 .unwrap_or_default();
+            let message = commit
+                .message_raw()
+                .ok()
+                .map(|m| String::from_utf8_lossy(m).trim().to_string())
+                .unwrap_or_default();
             let author = commit
                 .author()
                 .map(|a| a.name.to_str_lossy().into_owned())
                 .unwrap_or_default();
             let time_ms = commit.time().map(|t| t.seconds * 1000).unwrap_or(0);
-            let changed = if with_diffs {
-                changed_files(&repo, &commit).unwrap_or_default()
+            let (changed, stats) = if with_diffs {
+                (changed_files(&repo, &commit).unwrap_or_default(), diff_stat(&repo, &commit).ok())
             } else {
-                Vec::new()
+                (Vec::new(), None)
             };
 
-            commits.push(CommitMeta { oid, short, summary, author, time_ms, changed });
+            commits.push(CommitMeta { oid, short, summary, author, time_ms, changed, message, stats });
         }
     }
 
     // rev-walk order is not guaranteed to be time-sorted; sort so `commit_at` is correct.
     commits.sort_by(|a, b| b.time_ms.cmp(&a.time_ms));
     Ok(History { head, workdir, commits })
+}
+
+/// Cut a message to [`MESSAGE_CAP`] bytes on a character boundary, marking the cut. Call it on
+/// text that has **already been redacted** (see [`CommitMeta::message`]).
+pub fn cap_message(m: &str) -> String {
+    if m.len() <= MESSAGE_CAP {
+        return m.to_string();
+    }
+    let mut end = MESSAGE_CAP;
+    while !m.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &m[..end])
+}
+
+/// Lines added and removed vs the first parent (a root commit diffs vs the empty tree).
+fn diff_stat(repo: &gix::Repository, commit: &gix::Commit<'_>) -> anyhow::Result<DiffStat> {
+    let this_tree = commit.tree()?;
+    let parent_tree = match commit.parent_ids().next() {
+        Some(pid) => repo.find_commit(pid.detach())?.tree()?,
+        None => repo.empty_tree(),
+    };
+    let s = parent_tree.changes()?.stats(&this_tree)?;
+    Ok(DiffStat { files: s.files_changed, insertions: s.lines_added, deletions: s.lines_removed })
 }
 
 /// Repo-relative paths a commit changed vs its first parent (a root commit diffs vs the
@@ -205,6 +257,12 @@ fn changed_files(repo: &gix::Repository, commit: &gix::Commit<'_>) -> anyhow::Re
         opts.track_path();
     });
     platform.for_each_to_obtain_tree(&this_tree, |change| {
+        // A tree diff reports every directory on the way down to a changed file as a change
+        // of its own. Those are not files: left in, a commit that touched `src/orders/wal.rs`
+        // "changed" `src`, `src/orders` and the file — three paths, and a count of three.
+        if change.entry_mode().is_tree() {
+            return Ok::<_, std::convert::Infallible>(ControlFlow::Continue(()));
+        }
         let loc = match change {
             Change::Addition { location, .. }
             | Change::Modification { location, .. }
@@ -232,7 +290,21 @@ mod tests {
             author: String::new(),
             time_ms,
             changed: Vec::new(),
+            message: String::new(),
+            stats: None,
         }
+    }
+
+    #[test]
+    fn a_long_message_is_cut_on_a_character_boundary_and_says_so() {
+        let short = "fix: one line";
+        assert_eq!(cap_message(short), short, "a message under the cap is untouched");
+        // 'é' is two bytes, so an odd cap lands mid-character unless the cut backs off
+        let long = "é".repeat(MESSAGE_CAP);
+        let cut = cap_message(&long);
+        assert!(cut.ends_with('…'), "the cut is marked");
+        assert!(cut.len() <= MESSAGE_CAP + '…'.len_utf8());
+        assert!(cut.trim_end_matches('…').chars().all(|c| c == 'é'), "no character was split");
     }
 
     #[test]

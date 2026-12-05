@@ -7,20 +7,33 @@
   <meta http-equiv="Content-Security-Policy"
         content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self';" />
   <title>loregraph — memory canvas</title>
+  <link rel="icon" href="./logo.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
   <header class="app-header">
     <div class="brand">
-      <span class="brand-name">loregraph</span>
-      <span class="brand-sub">memory knowledge-graph · PoC canvas</span>
+      <img class="brand-logo" src="./logo.svg" alt="" width="28" height="28" />
+      <div class="brand-text">
+        <span class="brand-name">loregraph <span class="brand-version" id="brand-version"></span></span>
+        <span class="brand-sub">memory knowledge-graph · PoC canvas</span>
+      </div>
+    </div>
+    <div class="nav">
+      <button id="nav-back" type="button" class="btn" aria-label="Back to the previous node" title="Back (Alt+←)" disabled>←</button>
+      <button id="nav-fwd" type="button" class="btn" aria-label="Forward to the next node" title="Forward (Alt+→)" disabled>→</button>
     </div>
     <div class="search">
       <input id="q" type="search" aria-label="Search memory" placeholder="ask: what do we already know about…" autocomplete="off" />
       <button id="q-btn" type="button">Search</button>
     </div>
     <div class="stats" id="stats">— nodes · — edges</div>
-    <nav class="filters" id="filters"><!-- type chips injected --></nav>
+    <div class="filter-row">
+      <nav class="filters" id="filters" aria-label="Node kinds"><!-- type chips injected --></nav>
+      <nav class="filters" id="agent-filters" aria-label="Agents" hidden><!-- agent chips injected --></nav>
+    </div>
+    <button id="timeline-btn" type="button" class="btn" aria-expanded="false" aria-controls="timeline">Timeline</button>
+    <button id="overview-btn" type="button" class="btn" aria-expanded="false" aria-controls="overview">Overview</button>
     <button id="reload" type="button" class="btn">Reload</button>
   </header>
 
@@ -28,6 +41,19 @@
 
   <main class="stage">
     <canvas id="canvas"></canvas>
+    <aside class="overview" id="overview" hidden aria-label="Graph overview">
+      <button class="panel-x" id="overview-x" type="button" aria-label="Close overview">×</button>
+      <h2>Overview</h2>
+      <section class="ov-moment" id="overview-moment" hidden aria-live="off"></section>
+      <div class="overview-total" id="overview-total"></div>
+      <div id="overview-kinds"></div>
+    </aside>
+    <div class="resizer" id="overview-resizer" role="separator" aria-orientation="vertical" aria-label="Resize the overview panel" tabindex="0" title="Drag to resize · double-click to reset"></div>
+    <div class="card" id="card" hidden role="dialog" aria-label="Event details">
+      <button class="panel-x" id="card-x" type="button" aria-label="Close">×</button>
+      <div id="card-body"></div>
+      <button class="card-more" id="card-more" type="button" aria-expanded="false">More</button>
+    </div>
     <aside class="panel" id="panel" hidden>
       <button class="panel-x" id="panel-x" type="button" aria-label="Close panel">×</button>
       <h2 id="panel-title">node</h2>
@@ -36,9 +62,49 @@
       <h3>Provenance</h3>
       <div class="panel-prov" id="panel-prov"></div>
       <h3>Neighbors</h3>
+      <div class="panel-more" id="panel-more" hidden></div>
       <ul class="panel-neighbors" id="panel-neighbors"></ul>
     </aside>
+    <div class="resizer" id="panel-resizer" role="separator" aria-orientation="vertical" aria-label="Resize the details panel" tabindex="0" title="Drag to resize · double-click to reset"></div>
   </main>
+
+  <section class="timeline" id="timeline" hidden aria-label="Timeline replay">
+    <div class="tl-row">
+      <button id="tl-play" type="button" class="btn tl-play" aria-label="Play">▶</button>
+      <button id="tl-prev" type="button" class="btn" aria-label="Previous event" title="Previous event">‹</button>
+      <button id="tl-next" type="button" class="btn" aria-label="Next event" title="Next event">›</button>
+      <div class="tl-now"><span class="tl-date" id="tl-date">—</span><span class="tl-what" id="tl-what"></span></div>
+      <span class="tl-count" id="tl-count"></span>
+      <label class="tl-opt">speed
+        <select id="tl-speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
+      </label>
+      <label class="tl-opt">show last
+        <select id="tl-tail"><option value="15">15 events</option><option value="40" selected>40 events</option><option value="100">100 events</option><option value="500">500 events</option></select>
+      </label>
+      <button id="tl-x" type="button" class="btn" aria-label="Close timeline">×</button>
+    </div>
+    <div class="tl-row tl-period">
+      <label class="tl-opt">period
+        <select id="tl-preset">
+          <option value="all" selected>all history</option>
+          <option value="1">last 24 hours</option>
+          <option value="3">last 3 days</option>
+          <option value="7">last 7 days</option>
+          <option value="14">last 14 days</option>
+          <option value="30">last 30 days</option>
+          <option value="custom">custom</option>
+        </select>
+      </label>
+      <label class="tl-opt">from <input id="tl-since" type="datetime-local" /></label>
+      <label class="tl-opt">to <input id="tl-until" type="datetime-local" /></label>
+      <span class="tl-count" id="tl-period-note"></span>
+    </div>
+    <div class="tl-track">
+      <canvas id="tl-density" aria-hidden="true"></canvas>
+      <input id="tl-range" type="range" min="0" max="1" step="1" value="0" aria-label="Moment in the history" />
+      <div class="tl-ends"><span id="tl-from"></span><span id="tl-to"></span></div>
+    </div>
+  </section>
 
   <footer class="hint">drag to pan · scroll to zoom · click a node to expand · this is the OSS PoC renderer (Cytoscape/Sigma are the MVP/scale tiers — see PLAN.md §6)</footer>
 

@@ -21,11 +21,13 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::Arc;
 
 use anyhow::Context as _;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
+use crate::at_rest::{AtRest, RecordPlace};
 use crate::coderepo;
 use crate::decision;
 use crate::embed::{DynEmbedder, Embedder};
@@ -157,15 +159,27 @@ fn decode_wal_record(payload: &[u8]) -> Option<WalRecord> {
 
 /// Frame a batch as `[u32 len][u32 crc32][payload]` per record — the on-disk shape shared by
 /// the WAL and the read-only inbox, so an inbox segment is replayable by the same code.
-fn frame_batch(recs: &[WalRecord]) -> Vec<u8> {
+///
+/// With `seal`, each payload is sealed first, bound to its place (the generation, and indexes
+/// counting up from the one given), and the frame is over the sealed bytes ([`crate::at_rest`]).
+fn frame_batch(
+    recs: &[WalRecord],
+    seal: Option<(&dyn AtRest, u64, u64)>,
+) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
-    for r in recs {
-        let payload = encode_wal_record(r);
+    for (k, r) in recs.iter().enumerate() {
+        let payload = match seal {
+            Some((seal, generation, first)) => {
+                let place = RecordPlace { generation, index: first + k as u64 };
+                seal.seal_record(place, &encode_wal_record(r))?
+            }
+            None => encode_wal_record(r),
+        };
         buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         buf.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
         buf.extend_from_slice(&payload);
     }
-    buf
+    Ok(buf)
 }
 
 /// Publish one batch into the inbox as a **complete, immutable segment**: write a temp file,
@@ -205,7 +219,7 @@ fn publish_inbox_segment(dir: &Path, recs: &[WalRecord]) -> std::io::Result<Path
     let dest = dir.join(format!("{name}.log"));
     {
         let mut f = File::create(&tmp)?;
-        f.write_all(&frame_batch(recs))?;
+        f.write_all(&frame_batch(recs, None)?)?;
         f.sync_all()?; // the bytes are durable BEFORE the name exists
     }
     std::fs::rename(&tmp, &dest)?;
@@ -249,20 +263,61 @@ struct Replay {
     /// `salvaged_notes` carries whatever manual notes could be rescued from it.
     legacy: bool,
     salvaged_notes: Vec<Node>,
+    /// Where the last intact frame ends. Anything past it is a torn or corrupt tail.
+    intact: u64,
+    /// How many intact frames there were: the index the next record takes.
+    frames: u64,
+    /// A sealed log entirely of the previous generation: the records of a checkpoint whose commit
+    /// landed and whose truncation did not. They are already in the database, so it does not
+    /// matter whether the log is whole: none of it carries anything the database lacks.
+    stale: bool,
 }
 
 /// CRC-framed write-ahead log: `[u32 len][u32 crc32][payload]` per record.
 struct Wal {
     file: File,
     path: PathBuf,
+    /// Seals each record before it is framed, for a store kept encrypted at rest.
+    seal: Option<Arc<dyn AtRest>>,
+    /// This log's generation and the index the next record takes: each sealed record is bound
+    /// to both (`RecordPlace`). Unused for a plain store.
+    generation: u64,
+    next: u64,
+    /// Set when a write to the log failed part-way. What is on disk may then be ahead of `next`, or
+    /// end in a torn frame, and appending more would reuse an index or land behind the tear, where
+    /// replay never reaches. So the log takes nothing more until the store is reopened, and the
+    /// reopen's replay settles what is on disk.
+    broken: Option<String>,
 }
 
 impl Wal {
-    fn open(path: &Path) -> std::io::Result<Self> {
+    fn open(
+        path: &Path,
+        seal: Option<Arc<dyn AtRest>>,
+        generation: u64,
+        next: u64,
+    ) -> std::io::Result<Self> {
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         Ok(Wal {
             file,
             path: path.to_path_buf(),
+            seal,
+            generation,
+            next,
+            broken: None,
+        })
+    }
+
+    /// Empty the log and start `generation` at index 0. Called only after the commit that
+    /// recorded `generation` in the database.
+    fn begin_generation(&mut self, generation: u64) -> std::io::Result<()> {
+        // The database already names `generation`: from here, a record sealed for the old one
+        // would be taken on replay for the previous log and dropped. So the log moves on first,
+        // and if it cannot be emptied it takes nothing more until a reopen recovers it.
+        self.generation = generation;
+        self.next = 0;
+        self.truncate().inspect_err(|e| {
+            self.broken = Some(format!("emptying it after a checkpoint failed: {e}"));
         })
     }
 
@@ -271,10 +326,25 @@ impl Wal {
         if recs.is_empty() {
             return Ok(());
         }
-        let buf = frame_batch(recs);
-        self.file.write_all(&buf)?;
-        self.file.flush()?;
-        self.file.sync_data()?; // fsync = durable ACK
+        if let Some(why) = &self.broken {
+            return Err(std::io::Error::other(format!(
+                "the write-ahead log takes no more records until the store is reopened ({why})"
+            )));
+        }
+        let buf = frame_batch(
+            recs,
+            self.seal.as_deref().map(|s| (s, self.generation, self.next)),
+        )?;
+        let written = self
+            .file
+            .write_all(&buf)
+            .and_then(|()| self.file.flush())
+            .and_then(|()| self.file.sync_data()); // fsync = durable ACK
+        if let Err(e) = written {
+            self.broken = Some(format!("an append failed: {e}"));
+            return Err(e);
+        }
+        self.next += recs.len() as u64;
         Ok(())
     }
 
@@ -295,6 +365,12 @@ impl Wal {
         Ok(())
     }
 
+    /// [`Wal::replay_sealed`] for a plain WAL.
+    #[cfg(test)]
+    fn replay(path: &Path) -> std::io::Result<Replay> {
+        Self::replay_sealed(path, None)
+    }
+
     /// Read every intact record; stop at the first torn/corrupt frame (a partial tail from a
     /// crash mid-append) rather than erroring. A missing WAL is an empty replay, but any
     /// other read error propagates — silently dropping an unreadable-but-present WAL would
@@ -304,8 +380,21 @@ impl Wal {
     /// binary cannot apply; rather than mis-decode it, replay switches to salvage mode and
     /// rescues the manual notes, which are the only records with nothing upstream to rebuild
     /// them from.
-    fn replay(path: &Path) -> std::io::Result<Replay> {
-        let empty = Replay { records: Vec::new(), legacy: false, salvaged_notes: Vec::new() };
+    ///
+    /// With `seal`, each record is opened first, at its place: the generation given and its index
+    /// in the log. A frame whose CRC holds but which does not open there is an error, not a torn
+    /// tail: it was written whole, under another key, at another place, or by someone without
+    /// one. The one exception is a log entirely of the previous generation
+    /// ([`Replay::stale`]).
+    fn replay_sealed(path: &Path, seal: Option<(&dyn AtRest, u64)>) -> std::io::Result<Replay> {
+        let empty = Replay {
+            records: Vec::new(),
+            legacy: false,
+            salvaged_notes: Vec::new(),
+            intact: 0,
+            frames: 0,
+            stale: false,
+        };
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(empty),
@@ -315,6 +404,8 @@ impl Wal {
         let mut legacy = false;
         let mut salvaged_notes = Vec::new();
         let mut i = 0usize;
+        let mut frames = 0u64;
+        let mut stale = false;
         while i + 8 <= bytes.len() {
             let len = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
             let crc = u32::from_le_bytes(bytes[i + 4..i + 8].try_into().unwrap());
@@ -323,10 +414,46 @@ impl Wal {
             if end > bytes.len() {
                 break; // torn tail
             }
-            let payload = &bytes[start..end];
-            if crc32fast::hash(payload) != crc {
+            let framed = &bytes[start..end];
+            if crc32fast::hash(framed) != crc {
                 break; // corrupt tail
             }
+            let opened;
+            let payload = match seal {
+                Some((seal, generation)) => {
+                    let here = RecordPlace { generation, index: frames };
+                    let misplaced = |why: String| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "WAL record {frames} (byte offset {i}) does not open at its place \
+                                 in generation {generation}: {why}"
+                            ),
+                        )
+                    };
+                    opened = if stale {
+                        // Once the log is the previous generation's, every record must be.
+                        let previous = RecordPlace { generation: generation - 1, ..here };
+                        seal.open_record(previous, framed).map_err(|e| misplaced(e.to_string()))?
+                    } else {
+                        match seal.open_record(here, framed) {
+                            Ok(p) => p,
+                            // Only a log that starts in the previous generation may be one.
+                            Err(e) if frames == 0 && generation > 0 => {
+                                let previous = RecordPlace { generation: generation - 1, ..here };
+                                let p = seal
+                                    .open_record(previous, framed)
+                                    .map_err(|_| misplaced(e.to_string()))?;
+                                stale = true;
+                                p
+                            }
+                            Err(e) => return Err(misplaced(e.to_string())),
+                        }
+                    };
+                    &opened[..]
+                }
+                None => framed,
+            };
             if payload.first() == Some(&LEGACY_JSON_FIRST_BYTE) {
                 legacy = true;
                 // Keep scanning: a note can sit anywhere in the log, and every frame here is
@@ -354,11 +481,12 @@ impl Wal {
                 }
             }
             i = end;
+            frames += 1;
         }
         if legacy {
             recs.clear();
         }
-        Ok(Replay { records: recs, legacy, salvaged_notes })
+        Ok(Replay { records: recs, legacy, salvaged_notes, intact: i as u64, frames, stale })
     }
 }
 
@@ -367,8 +495,9 @@ impl Wal {
 pub enum FeedOutcome {
     /// Provably unchanged since the last run — not read, not parsed, not embedded.
     Skipped,
-    /// Ingested `turns` turns; `incremental` when only the file's tail was parsed.
-    Ingested { turns: usize, incremental: bool },
+    /// Ingested `turns` turns; `incremental` when only the file's tail was parsed;
+    /// `unreadable` lines of the slice that were not records and were skipped.
+    Ingested { turns: usize, incremental: bool, unreadable: usize },
 }
 
 /// How this process holds the durable store.
@@ -496,6 +625,9 @@ pub struct Store {
     uncheckpointed: usize,
     /// When the last mutation landed, for the idle half of the checkpoint policy.
     last_mutation_ms: i64,
+    /// The cipher for a store kept encrypted at rest ([`Store::open_at_rest`]); `None` for a plain
+    /// one.
+    at_rest: Option<Arc<dyn AtRest>>,
 }
 
 /// What a merge changed, or would change. Returned by [`Store::preview_merge`] and
@@ -543,13 +675,22 @@ impl CanonCache {
     }
 }
 
+/// How many commits `lore index` keeps as Commit nodes by default — how far back a timeline replay
+/// goes. Mining costs about half a millisecond a commit with its diff (2,381 commits in 1.2 s on a
+/// deep repo), so 2,000 is a second at most; it was 400, a few weeks of an active repo.
+pub const DEFAULT_HISTORY: usize = 2000;
+
+/// `--history` as a cap: 0 means the whole history.
+pub fn history_cap(history: usize) -> usize {
+    if history == 0 { usize::MAX } else { history }
+}
+
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
 fn canon(p: &str) -> String {
-    Path::new(p)
-        .canonicalize()
+    crate::paths::canonical(Path::new(p))
         .ok()
         .map(|x| x.to_string_lossy().into_owned())
         .unwrap_or_else(|| p.to_string())
@@ -765,14 +906,14 @@ impl Store {
     fn open_retrying(dir: impl AsRef<Path>, access: Access) -> anyhow::Result<Self> {
         const BACKOFF_MS: [u64; 4] = [25, 50, 100, 200];
         let dir = dir.as_ref();
-        let mut last = match Self::open_with(dir, access) {
+        let mut last = match Self::open_with(dir, access, None) {
             Ok(s) => return Ok(s),
             Err(e) if is_lock_conflict(&e) => e,
             Err(e) => return Err(e),
         };
         for ms in BACKOFF_MS {
             std::thread::sleep(std::time::Duration::from_millis(ms));
-            match Self::open_with(dir, access) {
+            match Self::open_with(dir, access, None) {
                 Ok(s) => return Ok(s),
                 Err(e) if is_lock_conflict(&e) => last = e,
                 Err(e) => return Err(e),
@@ -853,17 +994,73 @@ impl Store {
         }
     }
 
-    fn open_with(dir: impl AsRef<Path>, access: Access) -> anyhow::Result<Self> {
+    /// Open a store kept **encrypted at rest**, read-write: `graph.redb` through
+    /// `at_rest`'s storage backend, and every WAL record sealed by it. See [`crate::at_rest`].
+    ///
+    /// Refuses a plain store rather than mixing a plaintext database with sealed records, and is
+    /// refused in turn by every plain open of the store it creates.
+    pub fn open_at_rest(dir: impl AsRef<Path>, at_rest: Arc<dyn AtRest>) -> anyhow::Result<Self> {
+        let dir = dir.as_ref();
+        let db_path = dir.join("graph.redb");
+        let plain_db =
+            db_path.metadata().is_ok_and(|m| m.len() > crate::at_rest::MAGIC.len() as u64)
+            && !crate::at_rest::is_sealed(&db_path);
+        // With no sealed database yet, a WAL already there is checked before anything is created:
+        // a plain one (a store whose `graph.redb` was lost) must be refused without leaving a
+        // sealed database beside it, which would make the store unopenable either way.
+        let plain_wal = !plain_db
+            && !crate::at_rest::is_sealed(&db_path)
+            && Wal::replay_sealed(&dir.join("wal.log"), Some((at_rest.as_ref(), 0))).is_err();
+        if plain_db || plain_wal {
+            anyhow::bail!(
+                "the store at {} is not encrypted at rest; it cannot be opened as one",
+                dir.display()
+            );
+        }
+        let mut store = Self::open_with(dir, Access::ReadWrite, Some(at_rest))?;
+        let drained = store.drain_inbox()?;
+        if drained > 0 {
+            tracing::info!("drained {drained} note record(s) from the inbox");
+        }
+        Ok(store)
+    }
+
+    fn open_with(
+        dir: impl AsRef<Path>,
+        access: Access,
+        at_rest: Option<Arc<dyn AtRest>>,
+    ) -> anyhow::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         let db_path = dir.join("graph.redb");
+        if at_rest.is_none() && crate::at_rest::is_sealed(&db_path) {
+            anyhow::bail!(
+                "the store at {} is encrypted at rest; it opens only with its key, through the \
+                 server that keeps it",
+                dir.display()
+            );
+        }
         // `ro` is a *local* handle: it holds the shared lock only for the rehydrate below and is
         // dropped at the end of this function. `db` is what the store keeps.
-        let (db, ro) = match access {
-            Access::ReadWrite => {
+        let (db, ro) = match (access, &at_rest) {
+            (Access::ReadWrite, Some(at_rest)) => {
+                std::fs::create_dir_all(&dir)?;
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&db_path)?;
+                let backend = crate::at_rest::Boxed(at_rest.graph_backend(file)?);
+                (Db::Rw(redb::Builder::new().create_with_backend(backend)?), None)
+            }
+            (Access::ReadOnly, Some(_)) => {
+                anyhow::bail!("a store encrypted at rest opens read-write only")
+            }
+            (Access::ReadWrite, None) => {
                 std::fs::create_dir_all(&dir)?;
                 (Db::Rw(Database::create(&db_path)?), None)
             }
-            Access::ReadOnly => {
+            (Access::ReadOnly, None) => {
                 if !db_path.exists() {
                     anyhow::bail!(
                         "no store at {} — run `lore index` first (read-only mode cannot \
@@ -898,6 +1095,8 @@ impl Store {
         // Deserialize persisted embedder metadata here but defer the mismatch check until
         // after WAL replay — otherwise WAL-only vectors (not yet in redb) bypass the guard.
         let stored_meta: Option<EmbedderMeta>;
+        // The WAL generation a sealed store's records are bound to (`at_rest::RecordPlace`).
+        let wal_generation: u64;
         {
             let rtx = match (&db, &ro) {
                 (Db::Rw(db), _) => db.begin_read()?,
@@ -951,6 +1150,11 @@ impl Store {
                 .get("embedder")?
                 .map(|raw| serde_json::from_slice::<EmbedderMeta>(raw.value()))
                 .transpose()?;
+            wal_generation = tm
+                .get("wal_generation")?
+                .map(|raw| serde_json::from_slice::<u64>(raw.value()))
+                .transpose()?
+                .unwrap_or(0);
             // Forward-compat guard: a store written by a newer binary may use encodings this
             // one would silently mis-read. Absent means pre-versioning, whose redb layout is
             // identical to v1 — only its WAL differs, and that is caught on its own bytes.
@@ -967,7 +1171,11 @@ impl Store {
 
         // Replay the WAL tail (records not yet folded into redb). Idempotent.
         let wal_path = dir.join("wal.log");
-        let replay = Wal::replay(&wal_path)?;
+        let replay =
+            Wal::replay_sealed(&wal_path, at_rest.as_deref().map(|s| (s, wal_generation)))?;
+        // A stale log's records are already in the database: replaying them is a no-op, and the
+        // log is emptied below so the current generation starts clean.
+        let (wal_keep, wal_next) = if replay.stale { (0, 0) } else { (replay.intact, replay.frames) };
         if replay.legacy {
             // A pre-binary WAL survived a crash. Everything in it except manual notes is
             // re-derivable by re-indexing the transcripts and repo; notes are not, so they are
@@ -1043,7 +1251,17 @@ impl Store {
         // Read-write appends to the store's own WAL; read-only appends to a private inbox
         // segment, created on first write so a pure reader leaves nothing behind.
         let journal = match access {
-            Access::ReadWrite => Journal::Main(Wal::open(&wal_path)?),
+            Access::ReadWrite => {
+                // Cut a torn tail off before appending. Left in place, it would sit between the
+                // intact records and every record appended from now on, and the next replay, which
+                // stops at it, would drop all of those: acknowledged writes lost on the next crash.
+                if wal_path.metadata().is_ok_and(|m| m.len() > wal_keep) {
+                    let f = OpenOptions::new().write(true).open(&wal_path)?;
+                    f.set_len(wal_keep)?;
+                    f.sync_all()?;
+                }
+                Journal::Main(Wal::open(&wal_path, at_rest.clone(), wal_generation, wal_next)?)
+            }
             Access::ReadOnly => Journal::Inbox { dir: dir.join("inbox"), mine: Vec::new() },
         };
 
@@ -1063,6 +1281,7 @@ impl Store {
             // so a server that opens a crash-recovered store checkpoints them promptly.
             uncheckpointed: replayed,
             last_mutation_ms: now_ms(),
+            at_rest,
         })
     }
 
@@ -1122,7 +1341,21 @@ impl Store {
             // append-only graph means only records the graph rejected as duplicates — no-ops on
             // replay, and there is no reason to replay them again on the next open.
             if let Journal::Main(wal) = &mut self.journal {
-                wal.truncate()?;
+                if self.at_rest.is_some() {
+                    // A sealed log may not restart its indexes in the same generation: a record
+                    // emptied away now could otherwise be put back where a new one will be. So the
+                    // generation moves on, durably, before the log is emptied.
+                    if wal.next > 0 {
+                        let next = wal.generation + 1;
+                        let wtx = db.begin_write()?;
+                        wtx.open_table(T_META)?
+                            .insert("wal_generation", serde_json::to_vec(&next)?.as_slice())?;
+                        wtx.commit()?;
+                        wal.begin_generation(next)?;
+                    }
+                } else {
+                    wal.truncate()?;
+                }
             }
             self.uncheckpointed = 0;
             return Ok(());
@@ -1217,10 +1450,22 @@ impl Store {
             let meta = EmbedderMeta { id: self.embedder.id(), dim: self.embedder.dim() };
             tmeta.insert("embedder", serde_json::to_vec(&meta)?.as_slice())?;
             tmeta.insert("format_version", serde_json::to_vec(&FORMAT_VERSION)?.as_slice())?;
+            // A sealed store's next WAL generation, in the same commit as the data: from here the
+            // old log's records are in the database, and none of them opens in the new log.
+            if let (Some(_), Journal::Main(wal)) = (&self.at_rest, &self.journal) {
+                let next = wal.generation + 1;
+                tmeta.insert("wal_generation", serde_json::to_vec(&next)?.as_slice())?;
+            }
         }
         wtx.commit()?; // redb fsync — the data is now durably in the cold store
         if let Journal::Main(wal) = &mut self.journal {
-            wal.truncate()?; // safe only after the commit above succeeded
+            // Safe only after the commit above succeeded.
+            if self.at_rest.is_some() {
+                let next = wal.generation + 1;
+                wal.begin_generation(next)?;
+            } else {
+                wal.truncate()?;
+            }
         }
         self.dirty.clear();
         self.uncheckpointed = 0;
@@ -1279,6 +1524,17 @@ impl Store {
         let Ok(entries) = std::fs::read_dir(&inbox) else {
             return Ok(0); // no inbox — the common case
         };
+        if self.at_rest.is_some() {
+            // A sealed store opens read-write only, so nothing of its own writes an inbox: a
+            // segment here is plain, written by someone else. It is never folded in.
+            if entries.filter_map(Result::ok).next().is_some() {
+                tracing::warn!(
+                    "{} holds segments, but a store encrypted at rest takes none; left in place",
+                    inbox.display()
+                );
+            }
+            return Ok(0);
+        }
         let mut paths: Vec<PathBuf> = entries
             .filter_map(Result::ok)
             .map(|e| e.path())
@@ -1287,7 +1543,7 @@ impl Store {
         paths.sort();
         let mut drained = 0usize;
         for path in paths {
-            let replay = match Wal::replay(&path) {
+            let replay = match Wal::replay_sealed(&path, None) {
                 Ok(r) if r.legacy => {
                     tracing::warn!("inbox segment {} is in a legacy format — left in place", path.display());
                     continue;
@@ -1362,6 +1618,7 @@ impl Store {
             header.backfill(&r.header);
         }
         let turns = slice.session.turns.len();
+        let unreadable = slice.session.unreadable_lines;
         let mut session = slice.session;
         prepare(&mut session);
         // An empty tail (the file grew by blank lines, or only records we skip) still advances
@@ -1381,7 +1638,7 @@ impl Store {
             turns_ingested: slice.next_index,
             updated_ms: now_ms(),
         });
-        Ok(FeedOutcome::Ingested { turns, incremental: slice.incremental })
+        Ok(FeedOutcome::Ingested { turns, incremental: slice.incremental, unreadable })
     }
 
     /// Records written since the last checkpoint — i.e. how much currently lives *only* in
@@ -1692,13 +1949,20 @@ impl Store {
             let content_hash = blake3::hash(t.text.as_bytes());
             let turn_identity = format!("{}:{}:{}", session_identity, t.index, content_hash.to_hex());
             let label: String = t.text.chars().take(48).collect();
-            let turn_node = Node::new(NodeKind::Turn, &turn_identity, label, t.ts_ms.unwrap_or(started))
+            let mut turn_node = Node::new(NodeKind::Turn, &turn_identity, label, t.ts_ms.unwrap_or(started))
                 .with_body(t.text.clone())
                 .with_summary(summarize(&t.text))
+                // Which agent, on the node itself and not only in its provenance: it is what
+                // a reader filters and colours by, and provenance is a citation.
+                .attr("agent", s.agent.tag())
+                .attr("role", if t.kind == MessageKind::User { "user" } else { "assistant" })
                 .with_provenance(Provenance {
                     span: Some((t.index, t.index)),
                     ..prov.clone()
                 });
+            if let Some(m) = t.model.as_deref().filter(|m| !m.is_empty()) {
+                turn_node = turn_node.attr("model", m);
+            }
             let turn_id = push_node(&mut recs, turn_node, &t.text);
             recs.push(WalRecord::Edge(Edge::new(session_id, turn_id, EdgeKind::Contains)));
 
@@ -1778,8 +2042,14 @@ impl Store {
         self.commit_mutations(recs)
     }
 
-    /// Crunch a repo into Repo/File/Symbol/Framework nodes + edges.
+    /// Crunch a repo into Repo/File/Symbol/Framework nodes + edges, with the newest
+    /// [`DEFAULT_HISTORY`] commits.
     pub fn ingest_repo(&mut self, root: &Path) -> anyhow::Result<()> {
+        self.ingest_repo_with(root, DEFAULT_HISTORY)
+    }
+
+    /// [`Self::ingest_repo`], keeping the newest `history` commits as Commit nodes (0 = all).
+    pub fn ingest_repo_with(&mut self, root: &Path, history: usize) -> anyhow::Result<()> {
         self.require_write("crunch a repo")?;
         let now = now_ms();
         let scan = coderepo::scan(root)?;
@@ -1788,7 +2058,7 @@ impl Store {
         let mut recs: Vec<WalRecord> = Vec::new();
 
         // Git history → the commit axis of the provenance wedge (best-effort; None if no repo).
-        let git = git::mine(root, 400);
+        let git = git::mine(root, history_cap(history));
         // The complete on-disk file set (not just symbol-bearing scan.files) so commits
         // touching non-symbol files (e.g. .md, .toml, .json) still generate ChangedBy edges.
         // Reuses scan's single skip-filtered walk — a second raw `walkdir` here re-descended
@@ -1800,7 +2070,7 @@ impl Store {
         let git_path_prefix: String = git
             .as_ref()
             .and_then(|g| g.workdir.as_ref())
-            .and_then(|wd| root.canonicalize().ok().map(|cr| (wd.clone(), cr)))
+            .and_then(|wd| crate::paths::canonical(root).ok().map(|cr| (wd.clone(), cr)))
             .and_then(|(wd, cr)| cr.strip_prefix(&wd).ok().map(|p| p.to_path_buf()))
             .map(|rel| {
                 let s = rel.to_string_lossy().replace('\\', "/");
@@ -1850,10 +2120,33 @@ impl Store {
             for c in &g.commits {
                 let summary = crate::redact::redact(&c.summary);
                 let author = crate::redact::redact(&c.author);
-                let commit_node = Node::new(NodeKind::Commit, &c.oid, c.short.clone(), c.time_ms)
+                let mut commit_node = Node::new(NodeKind::Commit, &c.oid, c.short.clone(), c.time_ms)
                     .with_body(summary)
                     .attr("oid", c.oid.clone())
-                    .attr("author", author)
+                    .attr("author", author.clone())
+                    // every path the commit changed, scanned or not — the ChangedBy edges
+                    // below only reach files this index run read
+                    .attr("files_changed", c.changed.len().to_string());
+                if c.message.lines().nth(1).is_some() {
+                    // only when there is more than the subject, which is already the body
+                    // redact the whole message, then shorten — never the other way round
+                    commit_node = commit_node
+                        .attr("message", crate::git::cap_message(&crate::redact::redact(&c.message)));
+                }
+                if !c.changed.is_empty() {
+                    // The paths themselves, not only the edges: a file this commit deleted, or
+                    // one outside what the index reads, has no File node to hang an edge on,
+                    // and would otherwise be a number with nothing behind it.
+                    let paths: Vec<&str> =
+                        c.changed.iter().take(crate::git::CHANGED_PATHS_CAP).map(String::as_str).collect();
+                    commit_node = commit_node.attr("changed_paths", paths.join("\n"));
+                }
+                if let Some(st) = c.stats {
+                    commit_node = commit_node
+                        .attr("insertions", st.insertions.to_string())
+                        .attr("deletions", st.deletions.to_string());
+                }
+                let commit_node = commit_node
                     .with_provenance(Provenance {
                         source_tool: "git".into(),
                         commit: Some(c.oid.clone()),
@@ -1865,6 +2158,16 @@ impl Store {
                 let commit_id = commit_node.id;
                 recs.push(WalRecord::Node(commit_node));
                 recs.push(WalRecord::Edge(Edge::new(repo_id, commit_id, EdgeKind::Contains)));
+                // Who wrote it, as a node: "what has this person been changing" is a walk
+                // from one Person, and an attribute on four hundred commits is not walkable.
+                // Identity is the author name as git records it — the same person under two
+                // spellings is two nodes, and no email is read or stored.
+                if !author.trim().is_empty() {
+                    let person = Node::new(NodeKind::Person, author.trim(), author.trim().to_string(), c.time_ms);
+                    let person_id = person.id;
+                    recs.push(WalRecord::Node(person));
+                    recs.push(WalRecord::Edge(Edge::new(person_id, commit_id, EdgeKind::Produced)));
+                }
                 // Commits are provenance anchors, not recallable "memories" — recall ranks
                 // over Turn/Decision/Implementation (PLAN.md §5.1), so they are NOT embedded
                 // into the search index (else a busy history floods every query).
@@ -1921,6 +2224,41 @@ impl Store {
         }
         // Every edge here may already exist; `upsert_edge` drops the duplicates, so the count
         // reported is edges *considered*, and re-running adds nothing.
+        let n = recs.len();
+        if n > 0 {
+            self.commit_mutations(recs)?;
+        }
+        Ok(n)
+    }
+
+    /// Write onto each session which models wrote its turns, and how many turns each:
+    /// `models = "claude-fable-5-2:411,claude-opus-5-5:12"`, most turns first.
+    ///
+    /// A whole-graph pass at the end of an index run rather than something ingest stamps,
+    /// because ingest often sees only a session's tail: a count taken from the forty new turns
+    /// of a four-hundred-turn session would overwrite the truth with a fraction of it. The
+    /// turns are all in the graph by now, so this counts them there.
+    ///
+    /// Idempotent, and quiet when nothing changed — a session whose `models` is already right
+    /// is not rewritten. Returns the number of sessions updated.
+    pub fn stamp_session_models(&mut self) -> anyhow::Result<usize> {
+        let mut recs: Vec<WalRecord> = Vec::new();
+        for s in self.graph.nodes.values().filter(|n| n.kind == NodeKind::Session) {
+            let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+            for id in self.graph.neighbor_ids(s.id) {
+                let Some(t) = self.graph.nodes.get(&id).filter(|t| t.kind == NodeKind::Turn) else { continue };
+                if let Some(m) = t.attrs.get("model") {
+                    *counts.entry(m.as_str()).or_default() += 1;
+                }
+            }
+            let mut ranked: Vec<(&str, usize)> = counts.into_iter().collect();
+            ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+            let models = ranked.iter().map(|(m, c)| format!("{m}:{c}")).collect::<Vec<_>>().join(",");
+            if models.is_empty() || s.attrs.get("models") == Some(&models) {
+                continue;
+            }
+            recs.push(WalRecord::Node(s.clone().attr("models", models)));
+        }
         let n = recs.len();
         if n > 0 {
             self.commit_mutations(recs)?;
@@ -1995,11 +2333,15 @@ fn contains_word(text: &str, word: &str) -> bool {
 fn rel_path(cache: &mut CanonCache, repo_canon: Option<&str>, touched: &str) -> String {
     let tc = cache.resolve(touched);
     if let Some(rr) = repo_canon {
+        // Repo-relative paths are `/`-separated whatever the OS: they are graph identity, and a
+        // Windows index must name `src/store.rs` exactly as a Unix one does.
+        // (Only on Windows: on Unix a backslash is a legal character in a file name.)
+        let slashed = |p: &str| if cfg!(windows) { p.replace('\\', "/") } else { p.to_string() };
         if let Some(stripped) = tc.strip_prefix(rr) {
-            return stripped.trim_start_matches(['/', '\\']).to_string();
+            return slashed(stripped.trim_start_matches(['/', '\\']));
         }
         if let Some(stripped) = touched.strip_prefix(rr) {
-            return stripped.trim_start_matches(['/', '\\']).to_string();
+            return slashed(stripped.trim_start_matches(['/', '\\']));
         }
     }
     touched.replace('\\', "/")
@@ -2287,6 +2629,7 @@ mod tests {
             text: text.to_string(),
             ts_ms: Some(1000 + i as i64),
             touched_files: files.iter().map(|s| s.to_string()).collect(),
+            model: None,
             raw: serde_json::Value::Null,
         }
     }
@@ -2300,6 +2643,7 @@ mod tests {
             started_at_ms: Some(1000),
             source_path: Some("/x/s-123.jsonl".into()),
             connector_version: Some("2.1.195".into()),
+            unreadable_lines: 0,
             turns: vec![
                 turn(0, MessageKind::User, "what store should we use", &[]),
                 turn(1, MessageKind::Assistant, "Let's use redb for the durable store.", &["src/store.rs"]),
@@ -2308,6 +2652,27 @@ mod tests {
     }
 
     /// A session anchored to `repo` (so decisions share a scope) with one decision turn.
+    #[test]
+    fn three_decisions_in_one_turn_are_three_nodes() {
+        // The extractor takes up to three per turn; identity is (scope, text), so they must not
+        // collapse into one node keyed on the turn.
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let rp = repo.path().to_string_lossy().to_string();
+        store
+            .ingest_session(&decision_sess(
+                "s1",
+                1000,
+                &rp,
+                "We'll use redb for the durable store. We decided to ship attest in the release. \
+                 Let's use age for the bundle encryption.",
+            ))
+            .unwrap();
+        let decisions = store.graph.nodes.values().filter(|n| n.kind == NodeKind::Decision).count();
+        assert_eq!(decisions, 3);
+    }
+
     fn decision_sess(id: &str, started: i64, repo: &str, decision: &str) -> CanonicalSession {
         CanonicalSession {
             native_session_id: id.into(),
@@ -2321,6 +2686,7 @@ mod tests {
             // stamped at the turn that made it, and a fixture whose session starts at 2000 while
             // its only turn claims 1000 is not a session any connector could produce.
             turns: vec![Turn { ts_ms: Some(started), ..turn(0, MessageKind::Assistant, decision, &[]) }],
+            unreadable_lines: 0,
         }
     }
 
@@ -2403,6 +2769,18 @@ mod tests {
     }
 
     #[test]
+    fn a_log_whose_write_failed_takes_nothing_more_until_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = Wal::open(&dir.path().join("wal.log"), None, 0, 0).unwrap();
+        let rec = WalRecord::Forget(7);
+        wal.append_batch(std::slice::from_ref(&rec)).unwrap();
+        wal.broken = Some("an append failed: disk full".into());
+        let err = wal.append_batch(std::slice::from_ref(&rec)).unwrap_err();
+        assert!(err.to_string().contains("until the store is reopened"), "{err}");
+        assert_eq!(Wal::replay(&dir.path().join("wal.log")).unwrap().records.len(), 1);
+    }
+
+    #[test]
     fn torn_wal_tail_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
         {
@@ -2418,7 +2796,17 @@ mod tests {
             f.write_all(b"partial").unwrap();
         }
         // open still succeeds; the intact records are recovered, the torn tail dropped.
+        let note = {
+            let mut store = Store::open(dir.path()).unwrap();
+            assert!(store.graph.node_count() >= 5);
+            // A record written after that recovery, and only to the WAL (no checkpoint)...
+            store.add_note(None, "written after a torn tail").unwrap()
+        };
+        // ...survives the next open: the tail was cut off, not appended after.
         let store = Store::open(dir.path()).unwrap();
-        assert!(store.graph.node_count() >= 5);
+        assert!(
+            store.graph.get(note).is_some(),
+            "a record appended after a torn tail was lost on the next replay"
+        );
     }
 }

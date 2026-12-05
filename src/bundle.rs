@@ -128,6 +128,22 @@ pub struct Manifest {
     /// A one-line reminder that travels with the file. Content was secret-redacted on ingest,
     /// but a bundle still carries real decisions and real file paths.
     pub note: String,
+    /// Present when the bundle was scrubbed for sharing: which rules, what they removed, and what
+    /// they cannot. Absent from a backup. A reader older than 0.4 ignores it and imports the
+    /// graph, which is still a valid graph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<ShareInfo>,
+}
+
+/// How a shared bundle was scrubbed. See [`crate::scrub`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareInfo {
+    /// The rule set, e.g. `share-v1`.
+    pub profile: String,
+    /// What was removed, by kind, and how many times.
+    pub removed: std::collections::BTreeMap<String, usize>,
+    /// What scrubbing by pattern cannot catch. Read before forwarding the bundle on.
+    pub warning: String,
 }
 
 /// Record counts, so a reader knows the shape before streaming the body.
@@ -225,6 +241,9 @@ pub struct ExportOptions {
     pub with_vectors: bool,
     /// Attribution to record in the manifest.
     pub source: Option<String>,
+    /// Scrub the bundle for handing to someone else, under this key — see [`crate::scrub`].
+    /// `None` writes the store as it is: a backup of your own, for your own machines.
+    pub share: Option<[u8; 32]>,
 }
 
 impl Default for ExportOptions {
@@ -236,6 +255,7 @@ impl Default for ExportOptions {
             until_ms: None,
             with_vectors: false,
             source: None,
+            share: None,
         }
     }
 }
@@ -291,7 +311,16 @@ pub fn export<W: Write>(
     opts: &ExportOptions,
     out: &mut W,
 ) -> anyhow::Result<Manifest> {
-    let (nodes, edges) = select(store, opts);
+    if opts.share.is_some() && opts.with_vectors {
+        // Embeddings are computed from the unscrubbed text, and text can be partly recovered from
+        // an embedding. Carrying them would undo the scrub; the recipient re-embeds the scrubbed
+        // text with its own embedder instead, which is what a bundle does by default anyway.
+        anyhow::bail!(
+            "a shared bundle cannot carry vectors: they were computed from the text before it was \
+             scrubbed. Drop --with-vectors; the recipient re-embeds what it receives"
+        );
+    }
+    let (mut nodes, mut edges) = select(store, opts);
 
     // Vector slots follow the nodes we are actually sending, so a bundle never references a node
     // it does not carry.
@@ -305,8 +334,30 @@ pub fn export<W: Write>(
         .collect();
 
     // Labels and the head are irreplaceable, so they travel in BOTH scopes.
-    let labels = intent::read_labels(data_dir).unwrap_or_default();
+    let mut labels = intent::read_labels(data_dir).unwrap_or_default();
     let head = OnboardHead::load(&intent::head_path(data_dir)).ok();
+
+    // A share is scrubbed here, after selection and before anything is written: one place, so
+    // nothing reaches `out` that this did not see. The head is weights and class tags — no text.
+    let mut vectors = vectors;
+    let share = match opts.share {
+        Some(key) => {
+            let mut sc = crate::scrub::Scrubber::new(key);
+            scrub_for_share(&mut sc, &mut nodes, &mut edges, &mut labels)?;
+            // Vector *slots* still travel (which nodes had an embedding, with no values — values
+            // were refused above), so their ids are re-keyed like every other id.
+            for (id, _) in vectors.iter_mut() {
+                *id = sc.rekey(*id);
+            }
+            vectors.sort_unstable_by_key(|(id, _)| *id);
+            Some(ShareInfo {
+                profile: crate::scrub::PROFILE.to_string(),
+                removed: sc.counts().clone(),
+                warning: crate::scrub::RESIDUAL_RISK.to_string(),
+            })
+        }
+        None => None,
+    };
 
     let manifest = Manifest {
         kind: "manifest".to_string(),
@@ -325,9 +376,16 @@ pub fn export<W: Write>(
             head: head.is_some(),
         },
         source: opts.source.clone(),
-        note: "Secrets were redacted on ingest, but this bundle carries real engineering \
-               decisions, file paths and commit ids. Treat it like source code."
-            .to_string(),
+        note: if share.is_some() {
+            "Scrubbed for sharing: see `share` for what was removed and what was not. It still \
+             carries engineering decisions, repo-relative paths and commit ids."
+                .to_string()
+        } else {
+            "Secrets were redacted on ingest, but this bundle carries real engineering \
+             decisions, file paths and commit ids. Treat it like source code."
+                .to_string()
+        },
+        share,
     };
 
     writeln!(out, "{}", serde_json::to_string(&manifest)?)?;
@@ -348,6 +406,88 @@ pub fn export<W: Write>(
     }
     out.flush()?;
     Ok(manifest)
+}
+
+/// Scrub selected nodes, edges and labels in place for a shared bundle.
+///
+/// Two passes, because a name has to be known before it can be found. The first learns: commit
+/// authors (from Person nodes and from each commit's `author`), and the usernames that any path in
+/// any field gives away — a transcript path under `/home/alice/` names Alice even where nothing
+/// else does. The second rewrites every field that travels.
+fn scrub_for_share(
+    sc: &mut crate::scrub::Scrubber,
+    nodes: &mut [Node],
+    edges: &mut [Edge],
+    labels: &mut [Label],
+) -> anyhow::Result<()> {
+    use crate::model::NodeKind;
+
+    for n in nodes.iter() {
+        if n.kind == NodeKind::Person {
+            sc.learn_person(&n.label);
+        }
+        if let Some(a) = n.attrs.get("author") {
+            sc.learn_person(a);
+        }
+        for t in [&n.label, &n.body, &n.summary].into_iter().chain(n.attrs.values()) {
+            sc.learn(t);
+        }
+        if let Some(p) = n.provenance.as_ref().and_then(|p| p.native_path.as_deref()) {
+            sc.learn(p);
+        }
+    }
+    for l in labels.iter() {
+        sc.learn(&l.query);
+    }
+    sc.seal()?;
+
+    for n in nodes.iter_mut() {
+        n.id = sc.rekey(n.id);
+        if n.kind == NodeKind::Person {
+            // The node *is* the name: its label becomes the pseudonym, and nothing else of it goes.
+            n.label = sc.person(&n.label);
+            n.body.clear();
+            n.summary.clear();
+        } else {
+            n.label = sc.text(&n.label);
+            n.body = sc.text(&n.body);
+            n.summary = sc.text(&n.summary);
+        }
+        for (k, v) in n.attrs.iter_mut() {
+            *v = if k == "author" { sc.person(v) } else { sc.text(v) };
+        }
+        if let Some(p) = n.provenance.as_mut() {
+            // Where the transcript sits on the exporter's disk is theirs, not the recipient's.
+            if p.native_path.take().is_some() {
+                sc.note_removed("transcript_path");
+            }
+            if let Some(id) = p.native_session_id.as_mut() {
+                *id = sc.pseudonym("session", id);
+            }
+        }
+        if n.kind == NodeKind::Session {
+            // Labelled from the native id ("session 3f2a1b9c"), which names a file on the
+            // exporter's machine. The pseudonym keeps sessions apart without that.
+            if let Some(id) = n.provenance.as_ref().and_then(|p| p.native_session_id.clone()) {
+                n.label = format!("session {}", id.trim_start_matches("session-"));
+            }
+        }
+    }
+    for e in edges.iter_mut() {
+        e.from = sc.rekey(e.from);
+        e.to = sc.rekey(e.to);
+        for v in e.attrs.values_mut() {
+            *v = sc.text(v);
+        }
+    }
+    for l in labels.iter_mut() {
+        l.query = sc.text(&l.query);
+    }
+    // Re-sort by the new ids, so a share under a fixed key is byte-reproducible — the property a
+    // signature over it depends on.
+    nodes.sort_unstable_by_key(|n| n.id);
+    edges.sort_unstable_by_key(|e| (e.from, e.to, e.kind as u8));
+    Ok(())
 }
 
 /// The nodes and edges a scope selects. Edges are kept only when **both** endpoints travel, so a
@@ -609,6 +749,7 @@ mod tests {
             started_at_ms: Some(1000),
             source_path: None,
             connector_version: None,
+            unreadable_lines: 0,
             turns: turns
                 .iter()
                 .enumerate()
@@ -618,6 +759,7 @@ mod tests {
                     text: t.to_string(),
                     ts_ms: Some(1000 + i as i64),
                     touched_files: vec![],
+                    model: None,
                     raw: serde_json::Value::Null,
                 })
                 .collect(),
