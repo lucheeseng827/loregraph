@@ -18,9 +18,9 @@ model what was already decided.
 [![Image size](https://img.shields.io/docker/image-size/mancube/loregraph?sort=semver&label=image)](https://hub.docker.com/r/mancube/loregraph)
 [![Platforms](https://img.shields.io/badge/platform-linux%20%7C%20macOS%20%7C%20windows-informational)](https://github.com/lucheeseng827/loregraph/releases)
 
-**Status: released.** The current release is **0.2.0** (2026-09-22). `main` is ahead of
-it: the tree is at 0.3.0, not released yet, so what `main` documents may not be in the
-release you install. Each tagged release publishes:
+**Status: released.** The current release is **0.3.0** (2026-12-05). `main` may be ahead of
+it, so what `main` documents may not be in the release you install. Each tagged release
+publishes:
 - `lore` binaries: static-musl builds for Linux (`x86_64`, `aarch64`), macOS
   (`x86_64`, Apple silicon) and Windows (`x86_64`), with a `SHA256SUMS`, on the
   [release page](https://github.com/lucheeseng827/loregraph/releases);

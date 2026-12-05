@@ -6,7 +6,7 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [0.3.0] — unreleased
+## [0.3.0] — 2026-12-05
 
 Everything since 0.2.0, in one release. Each part below says what it adds, newest first.
 
