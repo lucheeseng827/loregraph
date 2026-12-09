@@ -1326,7 +1326,9 @@ impl Store {
     /// **Delta, not a full rewrite.** Only ids touched since the last checkpoint are written, so
     /// recording one note costs one row instead of re-serializing the whole graph. The
     /// correctness condition is the append-only invariant on [`Dirty`]: nothing is ever removed
-    /// from memory, so "not dirty" always means "already correct in redb".
+    /// from memory, so "not dirty" always means "already correct in redb". One exception, handled
+    /// here: a read cursor migrated to its canonical key (`feed`) leaves its old key dirty and
+    /// absent, and that row is deleted.
     pub fn save(&mut self) -> anyhow::Result<()> {
         self.require_write("checkpoint")?;
         let Db::Rw(db) = &self.db else {
@@ -1438,10 +1440,21 @@ impl Store {
                 for (k, c) in &self.cursors {
                     tc.insert(k.as_str(), serde_json::to_vec(c)?.as_slice())?;
                 }
+                // A full rewrite inserts what is in memory; a key migrated away (see `feed`) is
+                // not, so its row would otherwise survive `lore index --full` and come back.
+                for k in self.dirty.cursors.iter().filter(|k| !self.cursors.contains_key(*k)) {
+                    tc.remove(k.as_str())?;
+                }
             } else {
                 for k in &self.dirty.cursors {
-                    if let Some(c) = self.cursors.get(k) {
-                        tc.insert(k.as_str(), serde_json::to_vec(c)?.as_slice())?;
+                    match self.cursors.get(k) {
+                        Some(c) => {
+                            tc.insert(k.as_str(), serde_json::to_vec(c)?.as_slice())?;
+                        }
+                        // A dirty key with no cursor was migrated away (see `feed`): drop its row.
+                        None => {
+                            tc.remove(k.as_str())?;
+                        }
                     }
                 }
             }
@@ -1569,6 +1582,13 @@ impl Store {
         self.cursors.get(&SourceCursor::key(source_id, path))
     }
 
+    /// Whether a read cursor changed since the last save — including a cursor only migrated to
+    /// its canonical key by a feed that otherwise skipped the transcript, which a caller that
+    /// saves only after ingesting something would never persist.
+    pub fn cursors_dirty(&self) -> bool {
+        !self.dirty.cursors.is_empty()
+    }
+
     /// How many transcripts this store is tracking.
     pub fn cursor_count(&self) -> usize {
         self.cursors.len()
@@ -1603,7 +1623,26 @@ impl Store {
         self.require_write("ingest a transcript")?;
         let bytes = std::fs::read(path)
             .with_context(|| format!("reading transcript {}", path.display()))?;
-        let key = SourceCursor::key(src.id(), &path.display().to_string());
+        // Keyed by the canonical path, so one file is one cursor however it was named: given as
+        // `session.jsonl` to `lore watch` after `lore index` read it as an absolute path, it was a
+        // different key and all 4,062 turns were read again (self-lab, 2026-12-05). A cursor a
+        // store recorded under the path as typed (before 0.4.1) is still honoured.
+        let typed = path.display().to_string();
+        let cursor_path = crate::paths::canonical(path)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| typed.clone());
+        let key = SourceCursor::key(src.id(), &cursor_path);
+        // Migrate a cursor recorded the old way to the canonical key before anything else — also
+        // before an early `Skipped` — so the transcript is never left with two rows, or with only
+        // a row a later spelling cannot find. The checkpoint deletes the old row.
+        let legacy = SourceCursor::key(src.id(), &typed);
+        if legacy != key && !self.cursors.contains_key(&key) {
+            if let Some(mut c) = self.cursors.remove(&legacy) {
+                self.dirty.cursors.insert(legacy);
+                c.path = cursor_path.clone();
+                self.record_cursor(c);
+            }
+        }
         let cursor = if full { None } else { self.cursors.get(&key) };
         let action = ingest::plan_read(cursor, src.resumable(), &bytes);
         let resume = match &action {
@@ -1629,7 +1668,7 @@ impl Store {
         let consumed = slice.consumed.min(bytes.len() as u64) as usize;
         self.record_cursor(SourceCursor {
             source_id: src.id().to_string(),
-            path: path.display().to_string(),
+            path: cursor_path,
             len: bytes.len() as u64,
             offset: consumed as u64,
             prefix_hash: ingest::fingerprint(&bytes[..consumed]),
@@ -1773,6 +1812,14 @@ impl Store {
                             v.len(),
                             self.embedder.id(),
                             self.embedder.dim()
+                        );
+                    }
+                    // A NaN or infinite component makes every cosine with it NaN, which no ranking
+                    // orders consistently; refuse it at the boundary like a wrong width.
+                    if v.iter().any(|x| !x.is_finite()) {
+                        anyhow::bail!(
+                            "a carried vector has a non-finite component — re-export the bundle \
+                             without --with-vectors so the vectors are recomputed here"
                         );
                     }
                     stats.vectors_carried += 1;
@@ -2673,6 +2720,58 @@ mod tests {
         assert_eq!(decisions, 3);
     }
 
+    #[test]
+    fn a_carried_vector_with_a_non_finite_component_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let node = Node::new(NodeKind::Decision, "nan::1", "use redb", 0);
+        let mut v = vec![0.0f32; store.embedder_dim()];
+        v[0] = f32::NAN;
+        let err = store.merge_records(vec![node.clone()], vec![], vec![(node.id, Some(v))]).unwrap_err();
+        assert!(err.to_string().contains("non-finite"), "{err}");
+        assert!(store.index.get(node.id).is_none(), "nothing reached the index");
+    }
+
+    #[test]
+    fn a_cursor_recorded_under_the_typed_path_moves_to_the_canonical_key() {
+        // A store from before cursors were canonical holds `session.jsonl`-style keys. The first
+        // feed under any spelling must move it — even when it returns Skipped — and the save must
+        // drop the old row, so one transcript is one cursor in memory and in redb.
+        let work = tempfile::tempdir().unwrap();
+        let file = work.path().join("s.jsonl");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/sessions/demo-claude-code.jsonl"),
+            &file,
+        )
+        .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let src = crate::ingest::claude_code::ClaudeCode;
+        let typed = work.path().join(".").join("s.jsonl");
+        let legacy = SourceCursor::key("claude_code", &typed.display().to_string());
+        {
+            let mut store = Store::open(data.path()).unwrap();
+            store.feed(&src, &file, false, |_| {}).unwrap();
+            // Rewrite it as an old store would have kept it.
+            let canonical = store.cursors.keys().next().unwrap().clone();
+            let mut c = store.cursors.remove(&canonical).unwrap();
+            c.path = typed.display().to_string();
+            store.dirty.cursors.insert(canonical);
+            store.record_cursor(c);
+            store.save().unwrap();
+        }
+        let mut store = Store::open(data.path()).unwrap();
+        assert!(store.cursors.contains_key(&legacy));
+        assert!(matches!(store.feed(&src, &typed, false, |_| {}).unwrap(), FeedOutcome::Skipped));
+        assert!(!store.cursors.contains_key(&legacy), "moved off the typed key");
+        assert_eq!(store.cursor_count(), 1);
+        assert!(store.cursors_dirty(), "a skip that migrated a cursor still has something to save");
+        store.save().unwrap();
+        drop(store);
+        let store = Store::open(data.path()).unwrap();
+        assert_eq!(store.cursor_count(), 1, "and the old row is gone from redb");
+        assert!(!store.cursors.contains_key(&legacy));
+    }
+
     fn decision_sess(id: &str, started: i64, repo: &str, decision: &str) -> CanonicalSession {
         CanonicalSession {
             native_session_id: id.into(),
@@ -2688,6 +2787,48 @@ mod tests {
             turns: vec![Turn { ts_ms: Some(started), ..turn(0, MessageKind::Assistant, decision, &[]) }],
             unreadable_lines: 0,
         }
+    }
+
+    #[test]
+    fn a_migrated_cursor_row_is_dropped_by_a_full_checkpoint_too() {
+        // A store from before cursors were canonical holds `session.jsonl`-style keys. The first
+        // feed under any spelling must move it — even when it returns Skipped — and the save must
+        // drop the old row, so one transcript is one cursor in memory and in redb.
+        let work = tempfile::tempdir().unwrap();
+        let file = work.path().join("s.jsonl");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/sessions/demo-claude-code.jsonl"),
+            &file,
+        )
+        .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let src = crate::ingest::claude_code::ClaudeCode;
+        let typed = work.path().join(".").join("s.jsonl");
+        let legacy = SourceCursor::key("claude_code", &typed.display().to_string());
+        {
+            let mut store = Store::open(data.path()).unwrap();
+            store.feed(&src, &file, false, |_| {}).unwrap();
+            // Rewrite it as an old store would have kept it.
+            let canonical = store.cursors.keys().next().unwrap().clone();
+            let mut c = store.cursors.remove(&canonical).unwrap();
+            c.path = typed.display().to_string();
+            store.dirty.cursors.insert(canonical);
+            store.record_cursor(c);
+            store.save().unwrap();
+        }
+        let mut store = Store::open(data.path()).unwrap();
+        assert!(store.cursors.contains_key(&legacy));
+        assert!(matches!(store.feed(&src, &typed, false, |_| {}).unwrap(), FeedOutcome::Skipped));
+        assert!(!store.cursors.contains_key(&legacy), "moved off the typed key");
+        assert_eq!(store.cursor_count(), 1);
+        assert!(store.cursors_dirty(), "a skip that migrated a cursor still has something to save");
+        // `lore index --full` rewrites every row instead of the dirty ones.
+        store.mark_all_dirty();
+        store.save().unwrap();
+        drop(store);
+        let store = Store::open(data.path()).unwrap();
+        assert_eq!(store.cursor_count(), 1, "and the old row is gone from redb");
+        assert!(!store.cursors.contains_key(&legacy));
     }
 
     #[test]

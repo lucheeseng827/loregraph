@@ -196,21 +196,22 @@ struct Version {
 /// Which build is answering. The canvas shows it beside the name; it is also what to quote
 /// in a bug report.
 async fn version() -> Json<Version> {
-    let mut features = Vec::new();
-    for (on, name) in [
-        (cfg!(feature = "mcp"), "mcp"),
-        (cfg!(feature = "attest"), "attest"),
-        (cfg!(feature = "neural"), "neural"),
-        (cfg!(feature = "byo-llm"), "byo-llm"),
-        (cfg!(feature = "systemone"), "systemone"),
-        (cfg!(feature = "index-hnsw"), "index-hnsw"),
-    ] {
-        if on {
-            features.push(name);
-        }
-    }
+    let features = FEATURES.iter().filter(|(on, _)| *on).map(|(_, name)| *name).collect();
     Json(Version { name: "loregraph", version: env!("CARGO_PKG_VERSION"), features })
 }
+
+/// Every Cargo feature, and whether this build has it. A test holds it to `Cargo.toml`: `encrypt`
+/// shipped in 0.4 without being added here, so `/v1/version` said a release build could not open
+/// a sealed bundle when it could.
+const FEATURES: &[(bool, &str)] = &[
+    (cfg!(feature = "mcp"), "mcp"),
+    (cfg!(feature = "attest"), "attest"),
+    (cfg!(feature = "encrypt"), "encrypt"),
+    (cfg!(feature = "neural"), "neural"),
+    (cfg!(feature = "byo-llm"), "byo-llm"),
+    (cfg!(feature = "systemone"), "systemone"),
+    (cfg!(feature = "index-hnsw"), "index-hnsw"),
+];
 
 #[derive(Deserialize)]
 struct GraphParams {
@@ -843,4 +844,27 @@ async fn history_context(
             .collect(),
         agents,
     })
+}
+
+#[cfg(test)]
+mod feature_list_tests {
+    use super::*;
+
+    #[test]
+    fn version_lists_every_cargo_feature() {
+        // `typesafe` is a deprecated alias of `systemone`; `default` is not a feature of its own.
+        let manifest = include_str!("../Cargo.toml");
+        let section = manifest.split("[features]").nth(1).expect("a [features] table");
+        let section = section.split("\n[").next().unwrap();
+        let declared: Vec<&str> = section
+            .lines()
+            .filter_map(|l| l.split_once('=').map(|(k, _)| k.trim()))
+            .filter(|k| !k.is_empty() && !k.starts_with('#') && *k != "default" && *k != "typesafe")
+            .collect();
+        assert!(declared.contains(&"encrypt"), "parsed the table: {declared:?}");
+        let listed: Vec<&str> = FEATURES.iter().map(|(_, n)| *n).collect();
+        for f in &declared {
+            assert!(listed.contains(f), "feature `{f}` is missing from /v1/version's FEATURES");
+        }
+    }
 }

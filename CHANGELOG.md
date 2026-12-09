@@ -6,6 +6,64 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.1] — 2026-12-09
+
+What the 0.4 self-lab found, fixed: every capability run against this project's own 4,062-turn
+session and the repository it built. Recall on an indexed repository answers from the
+conversation again, sessions are titled by what the user said, a transcript is read once however
+its path is spelled, and a shared bundle no longer carries the forge handle of whoever wrote it.
+Plus a workshop that runs every capability and checks it.
+
+### Added
+
+- **A workshop.** `examples/workshop/` walks every 0.4 capability in fourteen modules — index,
+  recall, the brief, intent, MCP, the canvas and API, a backup, a scrubbed share, a sealed share,
+  signed evidence, forgetting, keeping it fresh — on a repo and two sessions it makes itself.
+  `lab.sh` runs the tour and checks 55 outcomes in under a minute, and keeps its promise that
+  nothing leaves the machine whatever the caller's environment holds.
+
+### Changed
+
+- **`--share` takes the forge handle out too (`share-v2`).** The owner in a `github.com/<owner>/…`
+  link — GitLab, Bitbucket and Codeberg too — becomes `owner-…`, and so does an `@<owner>`
+  mention of it. On the self-lab's real store the author's handle was in a shared bundle 27
+  times; now 0. The repository name and the rest of the path stay, so a link still says what it
+  pointed to, but it no longer resolves. An owner is not hunted as a bare word: it is as often an
+  organisation with an ordinary name (`google`, `pkg`) as a person. The manifest's profile reads
+  `share-v2`.
+
+### Fixed
+
+- **A failed `lore export -o FILE` no longer destroys the bundle already at `FILE`.** The file was
+  truncated before the export began, so a refused share or an error halfway through left it
+  empty or half-written. The bundle is now written beside it and moved into place only once
+  complete; encrypted exports to a file go the same way.
+- **Recall on an indexed repo answers from the conversation again.** The semantic pass drew its
+  candidate pool from every vector and filtered to memories afterwards. On a real store 99.7% of
+  the vectors are code, so the pool was all symbols and every semantic hit was lost: five
+  questions about decisions made in the session returned only files and symbols matching one
+  word. The pool is now drawn from memory vectors only (`VectorIndex::search_where`: filtered
+  during the scan for brute force; for HNSW a widened walk, then an exact filtered scan). The
+  same five questions now answer from turns and decisions.
+- **A session is titled by what the user said, not by the harness.** Claude Code writes its
+  compaction summary, background-task notifications and hook feedback as `user` records; they
+  became titles ("This session is being continued from a previous conversation…",
+  `<task-notification>…`) and were mined for decisions. They are now read as a summary
+  (`isCompactSummary`) and as system turns (`turnOrigin` other than `human`, `promptSource:
+  system`, `isMeta`). This applies as transcripts are read: a store indexed before keeps the
+  turns and decisions it made from those records (re-indexing adds, it never withdraws), so
+  index into a fresh `--data-dir` to be rid of them.
+- **One transcript is one read cursor, however its path is spelled.** The cursor was keyed by the
+  path as given, so `lore watch --sessions session.jsonl` after `lore index` had read the file by
+  its absolute path re-read every turn. It is keyed by the canonical path; a cursor recorded the
+  old way is moved to that key on first read — also when the transcript is skipped as unchanged —
+  and its old row deleted, by an ordinary save, a full one (`lore index --full`) and a `lore watch`
+  tick alike.
+- **A carried vector with a NaN or infinite component is refused on import**, beside the width
+  check, and the HNSW fallback ranks a NaN score last as brute force does.
+- **`/v1/version` lists `encrypt`.** The feature list predated it, so a release build said it
+  could not open a sealed bundle. A test now holds the list to `Cargo.toml`.
+
 ## [0.4.0] — 2026-12-05
 
 Sharing memory, and seeing where it came from. A bundle can now be scrubbed for a peer

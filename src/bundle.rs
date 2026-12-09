@@ -138,7 +138,7 @@ pub struct Manifest {
 /// How a shared bundle was scrubbed. See [`crate::scrub`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareInfo {
-    /// The rule set, e.g. `share-v1`.
+    /// The rule set, e.g. `share-v2`.
     pub profile: String,
     /// What was removed, by kind, and how many times.
     pub removed: std::collections::BTreeMap<String, usize>,
@@ -434,6 +434,12 @@ fn scrub_for_share(
         }
         if let Some(p) = n.provenance.as_ref().and_then(|p| p.native_path.as_deref()) {
             sc.learn(p);
+        }
+    }
+    // Edge attributes are rewritten below, so whatever they reveal is learned too.
+    for e in edges.iter() {
+        for v in e.attrs.values() {
+            sc.learn(v);
         }
     }
     for l in labels.iter() {

@@ -2,8 +2,9 @@
 
 > The internals: the durable graph store + crash-safe commit protocol, the
 > content-addressed graph model, the ingest pipeline, the retrieval engine, the
-> canvas, and the engine seams. For the phased build plan, the crate stack, and the
-> honest moat, see [`PLAN.md`](./PLAN.md).
+> canvas, and the engine seams. For the phased build plan and the crate stack, see
+> [`PLAN.md`](./PLAN.md); for what the graph holds and how recall ranks, the README's
+> [Where it stands](./README.md#where-it-stands).
 >
 > Status: **early PoC — the core slice runs** (`index` / `ask` / `serve` / `mcp` /
 > `doctor` / `intent`). Last updated 2026-09-22 (0.2.0: the judgment seam, §7.1).

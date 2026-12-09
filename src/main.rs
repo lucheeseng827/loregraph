@@ -258,8 +258,9 @@ enum Cmd {
         #[arg(long)]
         repo: Option<PathBuf>,
         /// Scrub the bundle for handing to someone else: emails, URL credentials, IP addresses,
-        /// phone numbers, home directories and the usernames they reveal, and commit authors are
-        /// removed or pseudonymized, secrets are redacted again, transcript paths are dropped and
+        /// phone numbers, home directories and the usernames they reveal, commit authors, and
+        /// the owner in GitHub/GitLab/Bitbucket/Codeberg links and its @mentions are removed or
+        /// pseudonymized, secrets are redacted again, transcript paths are dropped and
         /// node ids are re-keyed. Your store is not changed. Names in free-form prose with no
         /// recognisable shape are NOT caught — the manifest says so, and so does this command.
         #[arg(long)]
@@ -1232,6 +1233,10 @@ fn watch_tick(
             "+{turns} turn(s) from {ingested} session(s), {crunched} repo crunch(es), \
              {drained} inbox record(s) → saved"
         );
+    } else if store.cursors_dirty() {
+        // Nothing new, but a cursor moved to its canonical key: save it, or every tick reopens
+        // the old one and migrates it again.
+        store.save()?;
     }
     Ok(())
 }
@@ -1999,6 +2004,38 @@ fn save_new_share_key(file: &Path, key: &[u8; 32]) -> anyhow::Result<()> {
 
 /// `lore export` — write a portable bundle.
 #[allow(clippy::too_many_arguments)]
+/// Write `path` only once `fill` has produced all of it: into a temporary file beside it, synced,
+/// then renamed over `path`. A failed export — a refused share, a store error halfway through —
+/// leaves whatever was at `path` before untouched, instead of truncated or half-written.
+fn write_atomically<T>(
+    path: &Path,
+    fill: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    use std::io::Write as _;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let name = path.file_name().with_context(|| format!("{} names no file", path.display()))?;
+    let tmp = dir.join(format!(".{}.tmp-{}", name.to_string_lossy(), std::process::id()));
+    let result = (|| {
+        let file = std::fs::File::create(&tmp)
+            .with_context(|| format!("creating {}", tmp.display()))?;
+        let mut w = std::io::BufWriter::new(file);
+        let value = fill(&mut w)?;
+        w.flush().with_context(|| format!("writing {}", tmp.display()))?;
+        w.get_ref().sync_all().with_context(|| format!("syncing {}", tmp.display()))?;
+        drop(w);
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("moving the finished bundle to {}", path.display()))?;
+        Ok(value)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 fn cmd_export(
     out: Option<&Path>,
     scope: &str,
@@ -2069,7 +2106,10 @@ fn cmd_export(
             w.flush()?;
         } else {
             let path = out.expect("checked above");
-            std::fs::write(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+            write_atomically(path, |w| {
+                use std::io::Write as _;
+                Ok(w.write_all(&bytes)?)
+            })?;
         }
         eprintln!(
             "encrypted to {recipients} recipient(s) — only their identities can open it"
@@ -2081,10 +2121,7 @@ fn cmd_export(
         bundle::export(&store, data_dir, &opts, &mut w)?
     } else {
         let path = out.expect("checked above");
-        let file = std::fs::File::create(path)
-            .with_context(|| format!("creating {}", path.display()))?;
-        let mut w = std::io::BufWriter::new(file);
-        bundle::export(&store, data_dir, &opts, &mut w)?
+        write_atomically(path, |w| bundle::export(&store, data_dir, &opts, w))?
     };
 
     if let (Some(key), Some(file)) = (share, share_key_file) {
@@ -2430,6 +2467,26 @@ fn cmd_intent(cmd: IntentCmd) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_export_leaves_the_previous_bundle_untouched() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.lorebundle");
+        std::fs::write(&path, b"the previous bundle").unwrap();
+
+        let r: anyhow::Result<()> = super::write_atomically(&path, |w| {
+            w.write_all(b"half a new bun")?;
+            anyhow::bail!("the share was refused")
+        });
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"the previous bundle");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no temporary file left");
+
+        super::write_atomically(&path, |w| Ok(w.write_all(b"the new bundle")?)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"the new bundle");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     use super::*;
 
     #[test]

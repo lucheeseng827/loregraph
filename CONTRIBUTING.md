@@ -30,8 +30,9 @@ the project's license.
   `println!` *panics* the moment someone pipes a subcommand into `head` or quits `less` early;
   `outln!` turns that into a silent exit 0. `lore mcp`'s stdout (the JSON-RPC transport) and
   `lore export`'s bundle writer are the deliberate exceptions. `tests/broken_pipe.rs` pins it.
-- **Be honest in docs.** The README's "what is and isn't a moat" section is load-bearing.
-  Don't add overclaims; name real competitors.
+- **State what is, and check it.** The README's "Where it stands" describes the graph and
+  how recall ranks as they are in the current release; change it when they change, keep every
+  claim one a reader can check, and say plainly where a number does not exist yet.
 
 ## Building & testing
 

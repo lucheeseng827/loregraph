@@ -262,7 +262,10 @@ pub fn recall_with_lens_at(
         } else {
             plan.pool(k).saturating_mul(SCOPED_POOL_WIDENING)
         };
-        for (id, sem) in store.index.search(&qv, semantic_pool) {
+        // Drawn from memory vectors only: filtered after the draw, the pool was all code atoms on
+        // any indexed repo and semantic recall returned nothing (see `VectorIndex::search_where`).
+        let is_memory = |id: NodeId| store.graph.get(id).is_some_and(|n| is_semantic_memory(n.kind));
+        for (id, sem) in store.index.search_where(&qv, semantic_pool, is_memory) {
             if sem <= 0.01 {
                 continue;
             }

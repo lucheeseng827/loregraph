@@ -67,8 +67,10 @@ pub struct Attestation {
     pub public_key: String,
     /// Detached signature over `digest`'s bytes, hex.
     pub signature: String,
-    /// When the attestation was made. Informational: the signature covers it, but a timestamp is a
-    /// claim by the signer, not a fact established by the maths.
+    /// When the attestation was made. Informational and **not signed**: the signature covers the
+    /// bundle digest only, so this field (like `signer`) can be changed without invalidating it.
+    /// Even signed it would be the signer's claim; when an attestation was made is established
+    /// only by an independent anchor (a transparency log, a trusted timestamp).
     pub signed_ms: i64,
     /// Free-form: who signed, and under what authority. Never inferred.
     #[serde(default, skip_serializing_if = "Option::is_none")]

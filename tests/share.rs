@@ -23,6 +23,7 @@ const PLANTED: &[&str] = &[
     "awonder",                    // the username it reveals, here also in a shell prompt
     "Alice Wonderland",           // commit author, and named in prose
     "Bob Builder",                // co-author named only in a commit trailer
+    "wonderdev",                  // a forge handle, in a PR link and an @mention (share-v2)
 ];
 
 fn lore(args: &[&str]) -> std::process::Output {
@@ -69,6 +70,7 @@ fn planted_store(root: &Path) -> PathBuf {
         line("u2", "the db is at 10.20.30.40 and fe80::1ff:fe23:4567:890a, on-call +1 415 555 0123"),
         line("u3", "clone https://deploy:hunter2@git.acme-corp.com/acme.git from awonder@laptop"),
         line("u4", "Alice Wonderland signed off on the redb decision"),
+        line("u5", "merged https://github.com/WonderDev/acme-store/pull/7, thanks @wonderdev"),
     ]
     .join("\n");
     std::fs::write(sessions.join("3f2a1b9c-planted.jsonl"), text + "\n").unwrap();
@@ -97,7 +99,7 @@ fn nothing_planted_survives_a_share() {
     // not a store that never held them.
     let (_, backup) = export(&store, &[]);
     let backup = String::from_utf8_lossy(&backup);
-    for v in ["alice.wonder@acme-corp.com", "10.20.30.40", "Alice Wonderland", "/home/awonder"] {
+    for v in ["alice.wonder@acme-corp.com", "10.20.30.40", "Alice Wonderland", "/home/awonder", "WonderDev"] {
         assert!(backup.contains(v), "control: the backup should still hold {v:?}");
     }
 
@@ -107,6 +109,8 @@ fn nothing_planted_survives_a_share() {
     let leaked: Vec<&&str> = PLANTED.iter().filter(|v| shared.contains(**v)).collect();
     assert!(leaked.is_empty(), "survived the share: {leaked:?}");
     assert!(!shared.to_lowercase().contains("awonder"), "the username, in any case");
+    assert!(!shared.to_lowercase().contains("wonderdev"), "the forge handle, in any case");
+    assert!(shared.contains("/acme-store/pull/7"), "the repository and the path stay");
 }
 
 #[test]
@@ -124,7 +128,7 @@ fn a_share_keeps_the_graph_and_says_what_it_removed() {
     assert!(m_backup.get("share").is_none(), "a backup is not marked as a share");
 
     let share = &m_shared["share"];
-    assert_eq!(share["profile"], "share-v1");
+    assert_eq!(share["profile"], "share-v2");
     for kind in ["email", "ip", "phone", "url_credentials", "home_path", "person", "transcript_path"] {
         assert!(share["removed"][kind].as_u64().unwrap_or(0) > 0, "nothing counted for {kind}: {share}");
     }

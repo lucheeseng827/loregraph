@@ -7,7 +7,8 @@
 > stated once, the architecture, the data model, the connectors, the crate stack,
 > the build order, and the risks the design owns — honest about what is deferred.
 >
-> Status: **0.4.0 is current (2026-12-05)**; 0.3.0 shipped the same morning, 0.2.0 (the
+> Status: **0.4.1 is current (2026-12-09)**, after 0.4.0 (2026-12-05); 0.3.0 shipped the
+> same morning of 0.4.0, 0.2.0 (the
 > judgment seam) on 2026-09-22 and the MVP as 0.1.x. Core slice runs
 > (`index`/`ask`/`serve`/`mcp`/`doctor`; recall quality R1–R4 + T1–T2 landed). Last updated
 > 2026-12-05. See
@@ -280,7 +281,7 @@ pub enum Cursor { ByteOffset(u64), RowId(i64), BubbleId(String),
 A four-stage pipeline — **discover → extract → mine → link** — run entirely off the hot
 path, fusing repo nodes with chat nodes.
 
-### 4.1 Precision split (goes verbatim into README "what is and isn't a moat")
+### 4.1 Precision split
 
 | Sub-capability | Precision | Engine |
 |---|---|---|
@@ -673,7 +674,7 @@ returns decision + session + file.
 decision extraction; redb graph kill-9-durable; lexical+HNSW search + bounded BFS;
 **stdio MCP server** (5 tools); axum API + **embedded Cytoscape canvas** (neighbor-first,
 server-side layout); CLI `index/serve/ask/mcp/doctor`; Apache LICENSE/NOTICE + README
-(mermaid + honest moat) + PLAN; static musl x86_64 + aarch64 via
+(mermaid + positioning) + PLAN; static musl x86_64 + aarch64 via
 cargo-dist + Homebrew + binstall + distroless.
 
 Build steps:
@@ -748,9 +749,10 @@ code + decisions — a wide blast radius).
   retained, `Unknown` fallback), per-connector `cli_version`/`version` gating,
   golden-fixture corpus per producer version, `lore doctor` surfaces
   unrecognized-line counts.
-- **[high] Thin/owned moat** — the transcript→decision-graph wedge and code-graph-over-MCP
-  are already shipped elsewhere; MCP exposure is commodity. → Lead with provenance edges +
-  air-gap pure-Rust, concede the rest loudly in the README.
+- **[high] Narrow differentiation** — transcript→decision-graph ingest and code graphs over
+  MCP exist elsewhere, and MCP itself is standard. → Lead with provenance edges +
+  air-gap pure-Rust, and describe the standard pieces (ingest, MCP, rendering) plainly as what
+  loregraph plugs into.
 - **[high] Secret leakage** — transcripts are dense with keys/`.env`/tokens. → Redact at
   ingest before persist/hash, default-on; `--raw` local-only and loud; `lore redact --audit`
   re-scans.

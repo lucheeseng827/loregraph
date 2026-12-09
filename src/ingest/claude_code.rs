@@ -136,7 +136,22 @@ fn parse(path: &Path, bytes: &[u8], resume: Option<&Resume>) -> SessionSlice {
         }
 
         let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        // A compacted conversation resumes with the harness's summary of it, written as a `user`
+        // record flagged `isCompactSummary`. It is a summary, not something the user said: read
+        // as a user turn it became the session's title ("This session is being continued from a
+        // previous conversation…") and its recap was mined for decisions (self-lab, 2026-12-05).
+        let compact_summary = v.get("isCompactSummary").and_then(|x| x.as_bool()) == Some(true);
+        // Likewise what the harness itself injects as a `user` record — background-task
+        // notifications (`turnOrigin: task_notification`, `promptSource: system`) and hook
+        // feedback (`isMeta`). Read as the user, a session that receives notifications was titled
+        // `<task-notification> <task-type>…`. A compaction summary is `turnOrigin: human`, so it
+        // is told apart by its own flag above.
+        let harness = v.get("isMeta").and_then(|x| x.as_bool()) == Some(true)
+            || v.get("promptSource").and_then(|x| x.as_str()) == Some("system")
+            || v.get("turnOrigin").and_then(|x| x.as_str()).is_some_and(|o| o != "human");
         let kind = match typ {
+            "user" if compact_summary => MessageKind::Summary,
+            "user" if harness => MessageKind::System,
             "user" => MessageKind::User,
             "assistant" => MessageKind::Assistant,
             "system" => MessageKind::System,
@@ -312,5 +327,32 @@ mod tests {
             vec![None, Some("claude-fable-5-2"), Some("claude-opus-5-5"), None, None],
             "a user's turn has no model, and neither does a record that names none"
         );
+    }
+
+    #[test]
+    fn a_compaction_summary_is_a_summary_not_the_user_speaking() {
+        let mut f = tempfile::Builder::new().suffix(".jsonl").tempfile().unwrap();
+        writeln!(f, r#"{{"type":"user","isCompactSummary":true,"timestamp":"2026-12-05T07:55:00Z","message":{{"role":"user","content":"This session is being continued from a previous conversation that ran out of context."}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"user","timestamp":"2026-12-05T07:56:00Z","message":{{"role":"user","content":"open the PR"}}}}"#).unwrap();
+        f.flush().unwrap();
+        let s = ClaudeCode.read_session(f.path()).unwrap();
+        assert_eq!(s.turns[0].kind, MessageKind::Summary);
+        assert_eq!(s.turns[1].kind, MessageKind::User);
+    }
+
+    #[test]
+    fn what_the_harness_injects_is_not_the_user_speaking() {
+        let mut f = tempfile::Builder::new().suffix(".jsonl").tempfile().unwrap();
+        for line in [
+            r#"{"type":"user","turnOrigin":"task_notification","promptSource":"system","message":{"role":"user","content":"<task-notification><status>pending</status></task-notification>"}}"#,
+            r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"Stop hook feedback: there are uncommitted changes"}}"#,
+            r#"{"type":"user","turnOrigin":"human","message":{"role":"user","content":"keep going"}}"#,
+            r#"{"type":"user","message":{"role":"user","content":"open the PR"}}"#,
+        ] {
+            writeln!(f, "{line}").unwrap();
+        }
+        f.flush().unwrap();
+        let kinds: Vec<MessageKind> = ClaudeCode.read_session(f.path()).unwrap().turns.iter().map(|t| t.kind).collect();
+        assert_eq!(kinds, vec![MessageKind::System, MessageKind::System, MessageKind::User, MessageKind::User]);
     }
 }

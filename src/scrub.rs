@@ -49,13 +49,19 @@ use regex::Regex;
 use crate::model::NodeId;
 
 /// The scrubbing rules, as a version a reader can check. Bump when what is removed changes.
-pub const PROFILE: &str = "share-v1";
+///
+/// - `share-v1` (0.4.0): secrets, emails, URL credentials, IPs, international phones, home
+///   directories and the usernames they reveal, commit authors and `Name <address>`.
+/// - `share-v2` (0.4.1): also the owner in `github.com/<owner>/…` (GitLab, Bitbucket, Codeberg
+///   too), wherever else that handle appears.
+pub const PROFILE: &str = "share-v2";
 
 /// What a recipient should know before trusting a shared bundle to be clean. Carried in the
 /// manifest of every shared bundle.
 pub const RESIDUAL_RISK: &str = "Scrubbed for sharing by pattern: secrets, emails, URL credentials, \
-IP addresses, international phone numbers, home directories and the usernames they reveal, and \
-commit authors were removed or pseudonymized. Names and identifiers in free-form prose that have \
+IP addresses, international phone numbers, home directories and the usernames they reveal, \
+commit authors, and the owners in GitHub/GitLab/Bitbucket/Codeberg links (so those links no longer \
+resolve; repository names are kept) were removed or pseudonymized. Names and identifiers in free-form prose that have \
 no recognisable shape (a first name, a customer, a codename, an internal hostname) were not. \
 A trained intent head, if included, was fitted on the unscrubbed queries. Read it before \
 forwarding it further.";
@@ -68,6 +74,45 @@ const GENERIC_USERS: &[&str] = &[
     "jenkins", "docker", "git", "www-data", "nobody", "guest", "default", "public", "shared",
 ];
 
+/// Path segments each forge serves in the owner position that name no owner
+/// (`github.com/orgs/…`, `gitlab.com/explore`). Per host: a word one forge reserves is an
+/// ordinary account name on another, and must be pseudonymized there.
+fn is_forge_page(host: &str, seg: &str) -> bool {
+    const GITHUB: &[&str] = &[
+        "orgs", "settings", "features", "about", "marketplace", "sponsors", "topics", "apps",
+        "login", "join", "explore", "notifications", "pricing", "enterprise", "security", "site",
+        "collections", "trending", "search",
+    ];
+    const GITLAB: &[&str] =
+        &["explore", "help", "users", "groups", "dashboard", "search", "projects", "admin"];
+    const BITBUCKET: &[&str] = &["account", "dashboard", "product", "site"];
+    const CODEBERG: &[&str] = &["explore", "user", "org", "admin", "notifications"];
+    let pages = match host.to_ascii_lowercase().as_str() {
+        "github.com" => GITHUB,
+        "gitlab.com" => GITLAB,
+        "bitbucket.org" => BITBUCKET,
+        "codeberg.org" => CODEBERG,
+        _ => return false,
+    };
+    pages.contains(&seg)
+}
+
+/// Where the owner sits in a [`forge_re`] match, relative to the match's start. A URL
+/// (`https://github.com:443/alice/…`) may carry a port before its path; an SCP-style remote
+/// (`git@github.com:alice/…`) puts the owner straight after the colon, and its owner may be all
+/// digits — so without a scheme, what the pattern read as `:port/` is the owner.
+fn forge_owner_span(c: &regex::Captures) -> (usize, usize) {
+    let base = c.get(0).map_or(0, |m| m.start());
+    let sep = &c["sep"];
+    let m = c.name("sep").expect("sep is not optional");
+    if c.name("scheme").is_none() && sep.len() > 1 {
+        (m.start() + 1 - base, m.end() - 1 - base)
+    } else {
+        let o = c.name("owner").expect("owner is not optional");
+        (o.start() - base, o.end() - base)
+    }
+}
+
 /// Removes PII from everything a shared bundle carries. One per share: its key is the bundle's.
 pub struct Scrubber {
     key: [u8; 32],
@@ -75,13 +120,26 @@ pub struct Scrubber {
     /// each with the pseudonym that replaces it. Compiled into one alternation by [`Self::seal`].
     learned: BTreeMap<String, String>,
     learned_re: Option<Regex>,
+    /// Forge account handles learned from links, each with its pseudonym. Kept apart from
+    /// `learned`: an owner is as often an organisation with an ordinary name (`google`, `pkg`) as
+    /// a person, so it is replaced where it is shaped as a handle — in a link and in an
+    /// `@mention` — and not hunted through prose as a bare word.
+    owners: BTreeMap<String, String>,
+    owners_re: Option<Regex>,
     counts: BTreeMap<String, usize>,
 }
 
 impl Scrubber {
     /// A scrubber under `key`. Callers that do not need repeatable output want [`Self::random`].
     pub fn new(key: [u8; 32]) -> Self {
-        Scrubber { key, learned: BTreeMap::new(), learned_re: None, counts: BTreeMap::new() }
+        Scrubber {
+            key,
+            learned: BTreeMap::new(),
+            learned_re: None,
+            owners: BTreeMap::new(),
+            owners_re: None,
+            counts: BTreeMap::new(),
+        }
     }
 
     /// A scrubber under a fresh random key: two shares of the same graph share no token.
@@ -168,6 +226,20 @@ impl Scrubber {
         for c in name_addr_re().captures_iter(s) {
             self.learn_person(&c["name"]);
         }
+        self.learn_forge_owners(s);
+    }
+
+    /// Learn the account handles that forge links reveal (`github.com/<owner>/…`), so the same
+    /// handle is also replaced where it is `@mentioned`.
+    pub fn learn_forge_owners(&mut self, s: &str) {
+        for c in forge_re().captures_iter(s) {
+            let (a, b) = forge_owner_span(&c);
+            let owner = c[0][a..b].trim_end_matches('.').to_lowercase();
+            if !owner.is_empty() && !is_forge_page(&c["host"], &owner) {
+                let p = format!("owner-{}", self.mac("owner", &owner));
+                self.owners.insert(owner, p);
+            }
+        }
     }
 
     /// Learn the usernames that home-directory paths in `s` reveal, so they are removed wherever
@@ -189,6 +261,18 @@ impl Scrubber {
     /// Fails closed: a share whose names cannot be hunted is refused rather than written under a
     /// profile that claims they were.
     pub fn seal(&mut self) -> anyhow::Result<()> {
+        if !self.owners.is_empty() {
+            let mut hs: Vec<&String> = self.owners.keys().collect();
+            hs.sort_by_key(|h| std::cmp::Reverse(h.len()));
+            let alt = hs.iter().map(|h| regex::escape(h)).collect::<Vec<_>>().join("|");
+            // `@handle`; where it ends is checked by `text` without consuming the next
+            // character, so `@alice@alice` is two mentions and `@alice-dev` is not `@alice`.
+            let re = regex::RegexBuilder::new(&format!(r"(?i)@(?P<h>{alt})"))
+                .size_limit(256 << 20)
+                .build()
+                .map_err(|e| anyhow::anyhow!("cannot build the matcher for {} forge handles, so the share was not written: {e}", self.owners.len()))?;
+            self.owners_re = Some(re);
+        }
         if self.learned.is_empty() {
             return Ok(());
         }
@@ -231,6 +315,20 @@ impl Scrubber {
             let norm = norm_name(&c["name"]);
             format!("person-{} <{}>", sc.mac("person", &norm), &c["addr"])
         });
+        // Forge links before emails, so the user in `https://alice@github.com/owner/…` cannot hide
+        // the host from this rule (the email rule then takes `alice@github.com`); and before the
+        // learned-name hunt, so they are counted as what they are.
+        s = self.replace(&s, forge_re(), "forge_owner", |sc, c| {
+            let (a, b) = forge_owner_span(c);
+            let whole = &c[0];
+            let raw = &whole[a..b];
+            let owner = raw.trim_end_matches('.').to_lowercase();
+            if owner.is_empty() || is_forge_page(&c["host"], &owner) {
+                return whole.to_string();
+            }
+            let kept = raw.trim_end_matches('.').len();
+            format!("{}owner-{}{}", &whole[..a], sc.mac("owner", &owner), &whole[a + kept..])
+        });
         s = self.replace(&s, email_re(), "email", |sc, c| {
             let local = c["local"].to_lowercase();
             if local == "git" || local == "noreply" {
@@ -239,6 +337,24 @@ impl Scrubber {
                 sc.token("email", &c[0].to_lowercase())
             }
         });
+        if let Some(re) = self.owners_re.clone() {
+            let mut out = String::with_capacity(s.len());
+            let (mut last, mut n) = (0, 0);
+            for c in re.captures_iter(&s) {
+                let m = c.get(0).expect("group 0 always matches");
+                // A handle goes on through letters, digits, `_` and `-`: `@alice-dev` is not `@alice`.
+                if s[m.end()..].chars().next().is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
+                    continue;
+                }
+                out.push_str(&s[last..m.start()]);
+                out.push_str(&format!("@owner-{}", self.mac("owner", &c["h"].to_lowercase())));
+                last = m.end();
+                n += 1;
+            }
+            out.push_str(&s[last..]);
+            self.hit("forge_owner", n);
+            s = out;
+        }
         s = self.replace(&s, home_re(), "home_path", |_, c| {
             // `~/` only where the path went on: a bare `/home/alice` is `~`, not `~/`.
             format!("~{}", c.name("sep").map_or("", |m| m.as_str()))
@@ -349,6 +465,13 @@ lazy_re!(
 lazy_re!(
     name_addr_re,
     r"(?P<name>\p{Lu}[\p{L}\p{M}'’.\-]*(?: \p{Lu}[\p{L}\p{M}'’.\-]*){0,4}) <(?P<addr>[^<>\s@]+@[^<>\s]+)>"
+);
+// `github.com/<owner>`, `gitlab.com:<owner>` (an SSH remote) and the like. The owner is a user or
+// an organisation; either names who the work belongs to.
+// A URL's scheme is captured so a `:port` before the path is told from an SCP remote's colon.
+lazy_re!(
+    forge_re,
+    r"(?i)(?P<scheme>\b[a-z][a-z0-9+.\-]*://(?:[^/@\s]+@)?)?\b(?:[a-z0-9\-]+\.)*(?P<host>github\.com|gitlab\.com|bitbucket\.org|codeberg\.org)(?P<sep>:\d{1,5}/|[/:])(?P<owner>[A-Za-z0-9][A-Za-z0-9_.\-]*)"
 );
 lazy_re!(ipv4_re, r"\b(?:\d{1,3}\.){3}\d{1,3}\b");
 lazy_re!(ipv6_re, r"\b[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}\b");
@@ -516,6 +639,64 @@ mod tests {
         assert_eq!(a.rekey(1), a.rekey(1));
         assert_ne!(a.rekey(1), Scrubber::new([8u8; 32]).rekey(1));
         assert_ne!(a.rekey(1), 1);
+    }
+
+    #[test]
+    fn a_forge_owner_is_pseudonymized_in_links_and_everywhere_else() {
+        let mut s = sc();
+        let text = "see https://github.com/Alice-Dev/storage/pull/12, git@github.com:alice-dev/storage.git \
+                    and gitlab.com/alice-dev/other; thanks @alice-dev. Docs: github.com/orgs/acme/teams";
+        s.learn(text);
+        s.seal().unwrap();
+        let out = s.text(text);
+        assert!(!out.to_lowercase().contains("alice-dev"), "{out}");
+        let p = format!("owner-{}", s.mac("owner", "alice-dev"));
+        assert!(out.contains(&format!("github.com/{p}/storage/pull/12")), "repo and path kept: {out}");
+        assert!(out.contains(&format!("git@github.com:{p}/storage.git")), "{out}");
+        assert!(out.contains(&format!("gitlab.com/{p}/other")), "{out}");
+        assert!(out.contains(&format!("@{p}")), "the mention goes too: {out}");
+        assert!(out.contains("github.com/orgs/"), "a forge page is not an owner: {out}");
+        assert_eq!(s.counts()["forge_owner"], 4, "three links and one mention");
+
+        // An owner is often an organisation with an ordinary name: it goes from links and
+        // mentions, not from every sentence that uses the word.
+        let mut s = sc();
+        let text = "uses github.com/google/uuid; we google it and import pkg from github.com/pkg/errors";
+        s.learn(text);
+        s.seal().unwrap();
+        let out = s.text(text);
+        assert!(out.contains("we google it") && out.contains("import pkg from"), "{out}");
+        assert!(!out.contains("github.com/google/") && !out.contains("github.com/pkg/"), "{out}");
+    }
+
+    #[test]
+    fn forge_owner_edge_cases_do_not_leak() {
+        let mut s = sc();
+        let text = "https://github.com:443/alice-dev/repo, ssh://git@ssh.github.com:443/xo, \
+                    ssh://git@gitlab.com:22/bob/repo, git@github.com:12345/repo.git, \
+                    gitlab.com/orgs/r, github.com/a/repo; @alice-dev@alice-dev, @a and @alice-dev-extra; \
+                    https://carol@github.com:443/secret-owner/repo";
+        s.learn(text);
+        s.seal().unwrap();
+        let out = s.text(text);
+        let o = |h: &str| format!("owner-{}", s.mac("owner", h));
+        // A URL's port is kept and the owner after it goes.
+        assert!(out.contains(&format!("https://github.com:443/{}/repo", o("alice-dev"))), "{out}");
+        assert!(out.contains(&format!("ssh://git@gitlab.com:22/{}/repo", o("bob"))), "{out}");
+        // An SCP remote's owner may be all digits.
+        assert!(out.contains(&format!("git@github.com:{}/repo.git", o("12345"))), "{out}");
+        // `orgs` is a GitHub page, not a GitLab one; a one-letter owner is still an owner.
+        assert!(out.contains(&format!("gitlab.com/{}/r", o("orgs"))), "{out}");
+        assert!(out.contains(&format!("github.com/{}/repo", o("a"))), "{out}");
+        // Adjacent mentions both go; a longer handle is someone else.
+        assert!(out.contains(&format!("@{0}@{0}", o("alice-dev"))), "{out}");
+        assert!(out.contains(&format!("@{} and", o("a"))), "{out}");
+        assert!(out.contains("@alice-dev-extra"), "{out}");
+        assert!(out.contains(&format!("ssh.github.com:443/{}", o("xo"))), "a forge subdomain: {out}");
+        assert!(!out.contains("443/alice-dev") && !out.contains(":22/bob"), "{out}");
+        // A URL with a user in it: the owner still goes (and the user, as an address).
+        assert!(!out.contains("secret-owner") && !out.contains("carol"), "{out}");
+        assert!(out.contains(&format!("443/{}/repo", o("secret-owner"))), "{out}");
     }
 
     #[test]

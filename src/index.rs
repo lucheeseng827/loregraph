@@ -95,11 +95,21 @@ impl BruteForceIndex {
     /// is contract — `ask::recall` treats index position as rank when it seeds and slices the
     /// candidate pool. That final sort is O(k log k), far below the O(N log N) it replaces.
     pub fn search(&self, q: &[f32], k: usize) -> Vec<(NodeId, f32)> {
+        self.search_where(q, k, |_| true)
+    }
+
+    /// [`Self::search`] over only the entries `keep` accepts — filtered during the scan, so the
+    /// top-`k` are `k` accepted entries however many others outscore them. The scan visits every
+    /// vector either way, so the filter costs one call per entry.
+    pub fn search_where(&self, q: &[f32], k: usize, keep: impl Fn(NodeId) -> bool) -> Vec<(NodeId, f32)> {
         if k == 0 {
             return Vec::new();
         }
         let mut heap: BinaryHeap<Reverse<Scored>> = BinaryHeap::with_capacity(k.min(self.len()) + 1);
         for (seq, e) in self.entries.iter().enumerate() {
+            if !keep(e.id) {
+                continue;
+            }
             let cand = Scored { score: cosine(q, &e.vec), seq, id: e.id };
             if heap.len() < k {
                 heap.push(Reverse(cand));
@@ -265,6 +275,43 @@ impl VectorIndex {
             VectorIndex::Brute(b) => b.search(q, k),
             #[cfg(feature = "index-hnsw")]
             VectorIndex::Hnsw(h) => h.search(q, k),
+        }
+    }
+
+    /// Top-`k` among the entries `keep` accepts, descending.
+    ///
+    /// Recall wants the nearest *memories*, and in an indexed repo nearly every vector is a code
+    /// atom: drawn from all vectors and filtered after, a pool of 320 was 320 symbols and no
+    /// turn at all (a real store: 99.7% code vectors, every semantic hit lost — dogfood,
+    /// 2026-12-05). Brute force filters during its scan, exactly. HNSW has no filtered walk, so it
+    /// widens the candidate set until `k` accepted entries are found or the index is exhausted.
+    pub fn search_where(&self, q: &[f32], k: usize, keep: impl Fn(NodeId) -> bool) -> Vec<(NodeId, f32)> {
+        match self {
+            VectorIndex::Brute(b) => b.search_where(q, k, keep),
+            #[cfg(feature = "index-hnsw")]
+            VectorIndex::Hnsw(h) => {
+                // A few widenings of the approximate walk first; when the accepted entries are
+                // too sparse for that (memories are ~1% of an indexed repo's vectors, and a walk
+                // can return fewer than it was asked for without having run out), an exact scan
+                // of the accepted entries — the same cost as brute force, a few ms at 100k.
+                let mut want = k.max(1).saturating_mul(4);
+                for _ in 0..3 {
+                    let kept: Vec<(NodeId, f32)> =
+                        h.search(q, want).into_iter().filter(|(id, _)| keep(*id)).collect();
+                    if kept.len() >= k {
+                        return kept.into_iter().take(k).collect();
+                    }
+                    want = want.saturating_mul(4);
+                }
+                // NaN (a vector persisted before imports were checked) ranks last, as it does in
+                // brute force's comparator, instead of first under `total_cmp`.
+                let score = |v: &[f32]| Some(cosine(q, v)).filter(|s| !s.is_nan()).unwrap_or(f32::NEG_INFINITY);
+                let mut all: Vec<(NodeId, f32)> =
+                    h.entries().filter(|e| keep(e.id)).map(|e| (e.id, score(&e.vec))).collect();
+                all.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                all.truncate(k);
+                all
+            }
         }
     }
 }
