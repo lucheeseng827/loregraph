@@ -243,8 +243,7 @@ async fn graph(State(s): State<Shared>, Query(p): Query<GraphParams>) -> Json<Wi
         nodes.iter().map(|n| n.id).collect();
     let edges: Vec<WireEdge> = s
         .graph
-        .edges
-        .iter()
+        .live_edges()
         .filter(|e| ids.contains(&e.from) && ids.contains(&e.to))
         .map(WireEdge::from)
         .collect();

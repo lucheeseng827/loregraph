@@ -294,3 +294,30 @@ fn a_lens_that_sees_nothing_returns_nothing_rather_than_erroring() {
     let r = recall_with_lens(&store, "redb storage engine", 10, &RetrievalPlan::baseline(), &blind);
     assert!(r.results.is_empty(), "a blind lens returned {:?}", r.results);
 }
+
+/// Candidates used to be drawn from every memory and the hidden ones dropped after, so enough hidden
+/// memories on a subject pushed out visible ones that matched it less closely.
+#[test]
+fn many_hidden_memories_do_not_crowd_out_a_visible_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let close = node(1, NodeKind::Decision, "retry policy", "retry policy", Some("mine"));
+    let far = node(
+        2,
+        NodeKind::Decision,
+        "failures",
+        "what happens on failure: the retry policy, in full, with all of its many exceptions",
+        Some("mine"),
+    );
+    let mut nodes = vec![close, far];
+    nodes.extend((0..4_000u128).map(|i| {
+        node(100 + i, NodeKind::Decision, "retry policy", &format!("retry policy {i}"), Some("theirs"))
+    }));
+    let vectors = nodes.iter().map(|n| (n.id, None)).collect();
+    store.merge_records(nodes, vec![], vectors).unwrap();
+    let lens = Lens::granting(["mine"]).hiding_unscoped();
+    let found = recall_with_lens(&store, "retry policy", 5, &RetrievalPlan::baseline(), &lens);
+    let mut ids: Vec<&str> = found.results.iter().map(|e| e.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["1", "2"]);
+}

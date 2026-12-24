@@ -1364,7 +1364,23 @@ impl Store {
         }
         let wtx = db.begin_write()?;
         {
+            // Tombstones first, then what memory holds. What was forgotten and not added again is not
+            // in memory, so nothing below writes it back; what WAS added again is, and removing
+            // after the inserts deleted it, with the log that still had it truncated next. One
+            // transaction, so a crash cannot land one without the other.
             let mut tn = wtx.open_table(T_NODES)?;
+            let mut te = wtx.open_table(T_EDGES)?;
+            let mut tv = wtx.open_table(T_VECS)?;
+            for id in &self.dirty.deleted_nodes {
+                tn.remove(*id)?;
+                // Its vector goes with it, in every backend: the brute-force index reclaims the
+                // slot, HNSW zeroes it and stops returning it, and this removes the durable copy
+                // that would otherwise rebuild it on the next open.
+                tv.remove(*id)?;
+            }
+            for key in &self.dirty.deleted_edges {
+                te.remove(*key)?;
+            }
             if self.dirty.all {
                 for n in self.graph.nodes.values() {
                     tn.insert(n.id, serde_json::to_vec(n)?.as_slice())?;
@@ -1379,7 +1395,6 @@ impl Store {
                     }
                 }
             }
-            let mut te = wtx.open_table(T_EDGES)?;
             if self.dirty.all {
                 // `live_edges()`, not `edges` — and for the same reason the incremental branch
                 // below filters. `edges` is never compacted, so after a forget it still holds the
@@ -1395,29 +1410,13 @@ impl Store {
                 }
             } else {
                 for idx in &self.dirty.edges {
-                    if let Some(e) = self.graph.edges.get(*idx) {
-                        // An edge is live iff both endpoints are. `edges` is never compacted, so
-                        // a dirty index can still point at one whose node was forgotten after it
-                        // was marked — writing it would restore a reference to erased data.
-                        if self.graph.get(e.from).is_none() || self.graph.get(e.to).is_none() {
-                            continue;
-                        }
+                    // `edges` is never compacted, so a dirty index can still point at one whose
+                    // node was forgotten after it was marked — writing it would restore erased data.
+                    if let Some(e) = self.graph.live_edge(*idx) {
                         te.insert(edge_key(e), serde_json::to_vec(e)?.as_slice())?;
                     }
                 }
             }
-            // Tombstones, applied AFTER the inserts in this same transaction: a key that was
-            // both written and forgotten in one session must end up gone, and doing it in the
-            // other order would leave it. One transaction means a crash cannot land the inserts
-            // without the deletions.
-            for id in &self.dirty.deleted_nodes {
-                tn.remove(*id)?;
-            }
-            for key in &self.dirty.deleted_edges {
-                te.remove(*key)?;
-            }
-
-            let mut tv = wtx.open_table(T_VECS)?;
             if self.dirty.all {
                 for entry in self.index.entries() {
                     tv.insert(entry.id, vec_to_bytes(&entry.vec).as_slice())?;
@@ -1428,12 +1427,6 @@ impl Store {
                         tv.insert(*id, vec_to_bytes(v).as_slice())?;
                     }
                 }
-            }
-            // A forgotten node's vector goes with it, in every backend: the brute-force index
-            // reclaims the slot, HNSW zeroes it and stops returning it, and this removes the
-            // durable copy that would otherwise rebuild it on the next open.
-            for id in &self.dirty.deleted_nodes {
-                tv.remove(*id)?;
             }
             let mut tc = wtx.open_table(T_CURSORS)?;
             if self.dirty.all {
@@ -1737,7 +1730,7 @@ impl Store {
             }
         }
         let have: std::collections::HashSet<(NodeId, NodeId, EdgeKind)> =
-            self.graph.edges.iter().map(|e| (e.from, e.to, e.kind)).collect();
+            self.graph.live_edges().map(|e| (e.from, e.to, e.kind)).collect();
         let mut seen_edges: std::collections::HashSet<(NodeId, NodeId, EdgeKind)> =
             std::collections::HashSet::new();
         for e in edges {

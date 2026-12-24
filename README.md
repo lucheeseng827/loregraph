@@ -20,7 +20,7 @@ browser, and an MCP server your agent queries itself.
 <sub>`lore serve`: the memory graph on a canvas, replayed over time, every node tied to the
 session and commit it came from. More in [What it looks like](#what-it-looks-like).</sub>
 
-**Current release: 0.4.1.** Binaries for Linux, macOS and Windows, the
+**Current release: 0.4.2.** Binaries for Linux, macOS and Windows, the
 [`loregraph`](https://crates.io/crates/loregraph) crate, a Homebrew formula and a distroless
 image ([`mancube/loregraph`](https://hub.docker.com/r/mancube/loregraph)). `main` may be ahead
 of the release; [`CHANGELOG.md`](./CHANGELOG.md) says what each release holds. The brand name

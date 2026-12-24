@@ -532,8 +532,7 @@ fn select(store: &Store, opts: &ExportOptions) -> (Vec<Node>, Vec<Edge>) {
     let keep: std::collections::HashSet<NodeId> = nodes.iter().map(|n| n.id).collect();
     let mut edges: Vec<Edge> = store
         .graph
-        .edges
-        .iter()
+        .live_edges()
         .filter(|e| keep.contains(&e.from) && keep.contains(&e.to))
         .cloned()
         .collect();

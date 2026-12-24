@@ -7,7 +7,7 @@
 > stated once, the architecture, the data model, the connectors, the crate stack,
 > the build order, and the risks the design owns — honest about what is deferred.
 >
-> Status: **0.4.1 is current (2026-12-09)**, after 0.4.0 (2026-12-05); 0.3.0 shipped the
+> Status: **0.4.2 is current (2026-12-23)**, after 0.4.1 (2026-12-09) and 0.4.0 (2026-12-05); 0.3.0 shipped the
 > same morning of 0.4.0, 0.2.0 (the
 > judgment seam) on 2026-09-22 and the MVP as 0.1.x. Core slice runs
 > (`index`/`ask`/`serve`/`mcp`/`doctor`; recall quality R1–R4 + T1–T2 landed). Last updated

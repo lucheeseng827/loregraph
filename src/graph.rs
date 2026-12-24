@@ -22,6 +22,9 @@ pub struct MemGraph {
     /// pass reads it instead of scanning every node (see [`LabelIndex`]).
     pub labels: LabelIndex,
     edge_keys: HashSet<(NodeId, NodeId, &'static str)>,
+    /// Indices into `edges` of the ones dropped with a forgotten node. Kept, because the entries
+    /// stay in `edges`, and an endpoint can come back without them.
+    dead_edges: HashSet<usize>,
     /// node id → indices into `edges` incident to it (both directions). Lets `neighbors()`
     /// gather a node's induced edges without scanning all of `edges` (O(degree), not O(E)) —
     /// the canvas fires a neighbor query on every click/search hit.
@@ -126,6 +129,7 @@ impl MemGraph {
         for i in incident {
             let Some(edge) = self.edges.get(i).cloned() else { continue };
             self.edge_keys.remove(&(edge.from, edge.to, edge.kind.tag()));
+            self.dead_edges.insert(i);
             // The same index is listed under BOTH endpoints. Drop it from the other one as well,
             // or a later `neighbors()` on that node walks an edge into a node that is gone.
             let other = if edge.from == id { edge.to } else { edge.from };
@@ -149,15 +153,20 @@ impl MemGraph {
         removed
     }
 
-    /// Edges whose endpoints are both still present.
+    /// The edges that have not been forgotten.
     ///
-    /// The one rule that keeps a forgotten node from leaking through a direct `edges` scan:
-    /// **an edge is live iff both of its endpoints are.** Anything that reads `edges` in bulk
-    /// rather than through `neighbors()` should come through here.
+    /// Anything that reads `edges` in bulk rather than through `neighbors()` must come through here.
+    /// Checking that both endpoints exist is **not** the same: a node forgotten and later added again
+    /// is present, and the edges it had before are still erased. Nor is it needed: `upsert_edge` is the
+    /// only way in, reading a store from disk included, and refuses an edge without both endpoints, and
+    /// `forget_node` is the only way an endpoint leaves.
     pub fn live_edges(&self) -> impl Iterator<Item = &Edge> + '_ {
-        self.edges
-            .iter()
-            .filter(|e| self.nodes.contains_key(&e.from) && self.nodes.contains_key(&e.to))
+        self.edges.iter().enumerate().filter(|(i, _)| !self.dead_edges.contains(i)).map(|(_, e)| e)
+    }
+
+    /// The edge at `index` of `edges`, unless it was forgotten.
+    pub fn live_edge(&self, index: usize) -> Option<&Edge> {
+        self.edges.get(index).filter(|_| !self.dead_edges.contains(&index))
     }
 
     pub fn upsert_edge(&mut self, edge: Edge) -> Option<usize> {

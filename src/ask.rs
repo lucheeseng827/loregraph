@@ -251,21 +251,13 @@ pub fn recall_with_lens_at(
         // the `is_semantic_memory` filter drops, so value nodes can sit deep in the cosine
         // ranking. BruteForce scans every vector regardless, so a larger pool is ~free.
         // saturating_mul guards against overflow on a large k.
-        // Under a restricted lens, widen the pool. The pool is drawn from the index and *then*
-        // filtered, so hidden vectors consume slots in it: a caller whose top-`pool` neighbours are
-        // all invisible gets few candidates, or none, even though permitted material sits just
-        // below. Widening does not eliminate that — the pool is finite and in the worst case every
-        // vector in it is hidden, which scoping cannot fix and this does not pretend to — but it
-        // makes the common case behave, and it costs nothing on the unrestricted path.
-        let semantic_pool = if lens.is_unrestricted() {
-            plan.pool(k)
-        } else {
-            plan.pool(k).saturating_mul(SCOPED_POOL_WIDENING)
-        };
         // Drawn from memory vectors only: filtered after the draw, the pool was all code atoms on
         // any indexed repo and semantic recall returned nothing (see `VectorIndex::search_where`).
-        let is_memory = |id: NodeId| store.graph.get(id).is_some_and(|n| is_semantic_memory(n.kind));
-        for (id, sem) in store.index.search_where(&qv, semantic_pool, is_memory) {
+        // Through the lens for the same reason: hidden vectors took the pool's slots, so a scoped
+        // caller lost memories they may see whenever enough hidden ones matched better.
+        let candidate =
+            |id: NodeId| store.graph.get(id).is_some_and(|n| is_semantic_memory(n.kind) && lens.can_see(n));
+        for (id, sem) in store.index.search_where(&qv, plan.pool(k), candidate) {
             if sem <= 0.01 {
                 continue;
             }
@@ -369,15 +361,6 @@ pub fn recall_with_lens_at(
     let scored = bm25_scored(store, &tokens_lc, plan, lens);
     finalize(store, scored, k, query, !have_index, plan, lens)
 }
-
-/// How much wider the semantic candidate pool is when a lens restricts what may be seen.
-///
-/// Hidden vectors still occupy the pool — it is filled from the index and filtered afterwards — so
-/// without this a scoped caller's recall quietly degrades whenever the nearest neighbours are
-/// material they may not see. Four is a judgement, not a derivation: it is enough that a scope
-/// holding a quarter of the graph still fills `k`, and small enough that the brute-force backend's
-/// scan (which reads every vector regardless) is unaffected.
-const SCOPED_POOL_WIDENING: usize = 4;
 
 /// Centrality prior — applied ONLY to value nodes (`Decision`/`Implementation`). For those,
 /// a high degree means the decision shaped many files / was reached across many sessions: a

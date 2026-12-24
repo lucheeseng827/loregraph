@@ -72,7 +72,7 @@ with. The canvas shows it beside the name.
 
 ```bash
 curl -s 'http://127.0.0.1:7700/v1/version'
-# -> {"name":"loregraph","version":"0.4.1","features":["mcp","attest","encrypt"]}   # a release build
+# -> {"name":"loregraph","version":"0.4.2","features":["mcp","attest","encrypt"]}   # a release build
 ```
 
 ### GET /v1/summary

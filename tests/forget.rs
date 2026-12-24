@@ -286,3 +286,81 @@ fn a_full_rewrite_after_a_forget_does_not_write_dead_edge_rows_back() {
     assert!(reopened.graph.get(turn_id).is_none());
     assert!(reopened.graph.live_edges().count() > 0, "the full rewrite dropped every edge");
 }
+
+/// A decision, a second one that supersedes it, and the edge between them.
+fn pair() -> (lore::model::Node, lore::model::Node, lore::model::Edge) {
+    let node = |name: &str, text: &str| {
+        lore::model::Node::new(NodeKind::Decision, name, text, 1_000).with_body(text)
+    };
+    let (old, new) = (node("old", "we use sled for storage"), node("new", "we use redb for storage"));
+    let edge = lore::model::Edge::new(new.id, old.id, lore::model::EdgeKind::Supersedes);
+    (old, new, edge)
+}
+
+/// What is on disk after a save must be what memory held, and memory what was last asked for.
+fn saved(store: Store, dir: &Path) -> Store {
+    let mut store = store;
+    store.save().unwrap();
+    drop(store);
+    Store::open(dir).unwrap()
+}
+
+#[test]
+fn what_is_forgotten_and_added_again_before_a_save_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new, edge) = pair();
+    let mut store = Store::open(dir.path()).unwrap();
+    let vectors = vec![(old.id, None), (new.id, None)];
+    store.merge_records(vec![old.clone(), new.clone()], vec![edge.clone()], vectors.clone()).unwrap();
+    let mut store = saved(store, dir.path());
+
+    assert!(store.forget(old.id).unwrap());
+    store.merge_records(vec![old.clone(), new.clone()], vec![edge], vectors).unwrap();
+    let store = saved(store, dir.path());
+    assert!(store.graph.get(old.id).is_some(), "the node");
+    assert_eq!(store.graph.superseder_of(old.id), Some(new.id), "its edge");
+    let q = store.embed_query("we use sled for storage");
+    assert!(store.index.search(&q, 5).iter().any(|(id, _)| *id == old.id), "its vector");
+}
+
+#[test]
+fn adding_a_node_again_does_not_bring_back_what_was_forgotten_with_it() {
+    for full in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new, edge) = pair();
+        let mut store = Store::open(dir.path()).unwrap();
+        store.merge_records(vec![old.clone(), new.clone()], vec![edge], vec![(old.id, None)]).unwrap();
+        // Unsaved, so the edge is still waiting to be written when its node goes.
+        assert!(store.forget(old.id).unwrap());
+        store.merge_records(vec![old.clone()], vec![], vec![]).unwrap();
+        assert_eq!(store.graph.live_edges().count(), 0, "in memory");
+        if full {
+            store.mark_all_dirty();
+        }
+        let store = saved(store, dir.path());
+        assert!(store.graph.get(old.id).is_some());
+        assert_eq!(store.graph.live_edges().count(), 0, "on disk, full rewrite: {full}");
+        let q = store.embed_query("we use sled for storage");
+        assert!(store.index.search(&q, 5).iter().all(|(id, _)| *id != old.id), "nor its vector");
+    }
+}
+
+/// How `lore` itself could lose data: every command that forgets saves at once, so it took a crash
+/// between the two, and then the same memory indexed or imported again.
+#[test]
+fn what_a_crash_left_forgotten_can_be_added_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new, edge) = pair();
+    let mut store = Store::open(dir.path()).unwrap();
+    store.merge_records(vec![old.clone(), new.clone()], vec![edge.clone()], vec![(old.id, None)]).unwrap();
+    let mut store = saved(store, dir.path());
+    assert!(store.forget(old.id).unwrap());
+    drop(store); // killed before the save; the log has the deletion
+
+    let mut store = Store::open(dir.path()).unwrap();
+    assert!(store.graph.get(old.id).is_none(), "replayed");
+    store.merge_records(vec![old.clone()], vec![edge], vec![(old.id, None)]).unwrap();
+    let store = saved(store, dir.path());
+    assert!(store.graph.get(old.id).is_some());
+    assert_eq!(store.graph.superseder_of(old.id), Some(new.id));
+}

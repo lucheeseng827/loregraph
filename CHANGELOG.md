@@ -6,6 +6,26 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.2] — 2026-12-23
+
+Three fixes, mostly for programs that use `lore` as a library: ones that keep a store open and both
+forget and add, and ones that search through a lens. The command line meets the first only after a
+crash. The store format is the one 0.4.1 writes.
+
+### Fixed
+
+- **What is forgotten and added again before a save is no longer lost.** A save wrote the new row and
+  then applied the deletion, so the node, its vector and its edges were gone from disk, with the log
+  that still held them emptied next. Memory looked right until the store was reopened. Every `lore`
+  command that forgets saves at once, so there it took a `lore forget` or `lore retention` killed
+  before its save, and then the same memory indexed or imported again.
+- **Adding a forgotten node again no longer brings back the edges erased with it**, in memory, on disk
+  or in an exported bundle.
+- **A search through a lens (`ask::recall_with_lens`) no longer loses memories the caller may see.**
+  Candidates were drawn from every memory and filtered afterwards, so enough hidden ones that matched
+  better left no room for visible ones. The lens now applies as they are drawn. Results change for
+  scoped callers only.
+
 ## [0.4.1] — 2026-12-09
 
 What the 0.4 self-lab found, fixed: every capability run against this project's own 4,062-turn

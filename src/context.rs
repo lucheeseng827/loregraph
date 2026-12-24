@@ -319,7 +319,7 @@ fn resolve_scope(store: &Store, want: Option<&str>) -> (Option<String>, Option<S
 /// scoped request actually has focus hits to test.
 fn owners(store: &Store) -> HashMap<NodeId, NodeId> {
     let mut m: HashMap<NodeId, NodeId> = HashMap::new();
-    for e in &store.graph.edges {
+    for e in store.graph.live_edges() {
         if matches!(e.kind, EdgeKind::Contains | EdgeKind::Defines) {
             m.entry(e.to).or_insert(e.from);
         }
@@ -555,7 +555,7 @@ fn collect(
     // `or_insert` keeps the first `Continues` edge in `edges` order, which is the same one the
     // previous linear `find` returned.
     let mut continues: HashMap<NodeId, NodeId> = HashMap::new();
-    for e in &store.graph.edges {
+    for e in store.graph.live_edges() {
         if e.kind == EdgeKind::Continues {
             continues.entry(e.from).or_insert(e.to);
         }
@@ -580,7 +580,7 @@ fn collect(
     // Only files a chat turn or decision actually touched (the fusion edges), ranked by how
     // often. A repo's full file list is not context, it is noise.
     let mut touched: BTreeMap<NodeId, usize> = BTreeMap::new();
-    for e in &store.graph.edges {
+    for e in store.graph.live_edges() {
         if !matches!(e.kind, EdgeKind::Touches | EdgeKind::Produced) {
             continue;
         }
